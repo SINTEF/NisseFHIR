@@ -1,11 +1,8 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::sync::OnceLock;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use fluent_uri::{Uri, UriRef};
-use jsonschema::Validator;
+use jsonschema::{Draft, Validator};
 use serde_json::Value;
 
 use crate::error::{AppError, OperationIssue};
@@ -42,7 +39,12 @@ enum ObjectConstraint {
 
 pub struct FhirSchemaValidator {
     root_schema: Value,
-    validators: RwLock<HashMap<String, Arc<Validator>>>,
+    /// One validator compiled from the whole bundled schema and shared by
+    /// every resource type. Every FHIR resource can reach every other one
+    /// through `contained`, so compiling a validator per resource type
+    /// duplicates the entire schema graph each time (~37 MB per type, several
+    /// GB once a client has posted every type). Compiled lazily on first use.
+    validator: OnceLock<Result<Validator, String>>,
 }
 
 impl FhirSchemaValidator {
@@ -53,12 +55,29 @@ impl FhirSchemaValidator {
 
         Ok(Self {
             root_schema,
-            validators: RwLock::new(HashMap::new()),
+            validator: OnceLock::new(),
         })
     }
 
     pub fn validate_resource(&self, resource_type: &str, resource: &Value) -> Result<(), AppError> {
-        let validator = self.validator_for(resource_type)?;
+        let Some(schema) = self.resolve_ref(&format!("#/definitions/{resource_type}")) else {
+            return Err(AppError::BadRequest(format!(
+                "unsupported FHIR resource type '{resource_type}'"
+            )));
+        };
+
+        // The shared validator dispatches on the body's `resourceType`, so the
+        // body must name the type it is being validated as. Without this a
+        // body with a missing or different `resourceType` would match no (or
+        // the wrong) dispatch branch.
+        if resource.get("resourceType").and_then(Value::as_str) != Some(resource_type) {
+            return Err(AppError::Validation(vec![OperationIssue::error(
+                "invalid",
+                format!("resourceType must be '{resource_type}'"),
+            )]));
+        }
+
+        let validator = self.validator()?;
         let mut issues: Vec<_> = validator
             .iter_errors(resource)
             .map(|error| {
@@ -73,9 +92,7 @@ impl FhirSchemaValidator {
             })
             .collect();
 
-        if let Some(schema) = self.resolve_ref(&format!("#/definitions/{resource_type}")) {
-            self.collect_datatype_issues(schema, resource, "", None, &mut issues);
-        }
+        self.collect_datatype_issues(schema, resource, "", None, &mut issues);
 
         if issues.is_empty() {
             Ok(())
@@ -84,58 +101,52 @@ impl FhirSchemaValidator {
         }
     }
 
-    fn validator_for(&self, resource_type: &str) -> Result<Arc<Validator>, AppError> {
-        if let Some(existing) = self
-            .validators
-            .read()
-            .map_err(|_| AppError::Internal("schema validator cache lock poisoned".to_owned()))?
-            .get(resource_type)
-            .cloned()
-        {
-            return Ok(existing);
-        }
-
-        let compiled = Arc::new(self.compile_validator(resource_type)?);
-        let mut validators = self
-            .validators
-            .write()
-            .map_err(|_| AppError::Internal("schema validator cache lock poisoned".to_owned()))?;
-
-        Ok(validators
-            .entry(resource_type.to_owned())
-            .or_insert_with(|| Arc::clone(&compiled))
-            .clone())
+    fn validator(&self) -> Result<&Validator, AppError> {
+        self.validator
+            .get_or_init(|| self.compile_validator())
+            .as_ref()
+            .map_err(|error| AppError::Internal(error.clone()))
     }
 
-    fn compile_validator(&self, resource_type: &str) -> Result<Validator, AppError> {
-        let has_definition = self
+    /// Build one validator whose root dispatches on `resourceType`: an
+    /// `allOf` of `if resourceType == T then $ref T` branches. Each `if` is a
+    /// cheap constant comparison and only the matching branch validates, while
+    /// all branches share the single compiled definitions graph.
+    fn compile_validator(&self) -> Result<Validator, String> {
+        let definitions = self
             .root_schema
             .get("definitions")
+            .cloned()
+            .ok_or("bundled FHIR schema has no definitions")?;
+        let resource_types = self
+            .root_schema
+            .pointer("/discriminator/mapping")
             .and_then(Value::as_object)
-            .map(|definitions| definitions.contains_key(resource_type))
-            .unwrap_or(false);
+            .ok_or("bundled FHIR schema has no resourceType discriminator mapping")?;
 
-        if !has_definition {
-            return Err(AppError::BadRequest(format!(
-                "unsupported FHIR resource type '{resource_type}'"
-            )));
-        }
+        let branches: Vec<Value> = resource_types
+            .iter()
+            .map(|(resource_type, reference)| {
+                serde_json::json!({
+                    "if": {
+                        "properties": {"resourceType": {"const": resource_type}},
+                        "required": ["resourceType"]
+                    },
+                    "then": {"$ref": reference}
+                })
+            })
+            .collect();
+        let schema = serde_json::json!({
+            "definitions": definitions,
+            "allOf": branches,
+        });
 
-        let mut schema = self.root_schema.clone();
-        let object = schema.as_object_mut().ok_or_else(|| {
-            AppError::Internal("bundled FHIR schema root must be a JSON object".to_owned())
-        })?;
-
-        object.insert(
-            "$ref".to_owned(),
-            Value::String(format!("#/definitions/{resource_type}")),
-        );
-
-        jsonschema::validator_for(&schema).map_err(|error| {
-            AppError::Internal(format!(
-                "failed to compile FHIR schema validator for {resource_type}: {error}"
-            ))
-        })
+        // `if`/`then` needs Draft 7; the bundled schema declares Draft 6, whose
+        // other keywords Draft 7 interprets identically.
+        jsonschema::options()
+            .with_draft(Draft::Draft7)
+            .build(&schema)
+            .map_err(|error| format!("failed to compile FHIR schema validator: {error}"))
     }
 
     fn resolve_ref<'a>(&'a self, ref_path: &str) -> Option<&'a Value> {
@@ -1070,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn validator_caches_compiled_schemas() {
+    fn validator_is_compiled_once_and_shared_by_all_types() {
         let validator = FhirSchemaValidator::new().expect("validator should load");
 
         // First call compiles, second call uses cache

@@ -267,7 +267,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: examples/examples-json.zip
-          key: fhir-examples-7bbba6b4d9dbd812a93e9dedb97ff0d8bd902525a5e628071a0add302a0700d5
+          key: fhir-examples-33341524776ceb2a0c9711fa076ee6f44327e888050b3f4833113f83a932047a
 
       - name: Run E2E harness
         env:

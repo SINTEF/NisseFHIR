@@ -668,7 +668,7 @@ async fn metadata_returns_capability_statement() {
     assert_eq!(body["resourceType"], "CapabilityStatement");
     assert_eq!(body["status"], "active");
     assert_eq!(body["kind"], "instance");
-    assert_eq!(body["fhirVersion"], "6.0.0-ballot3");
+    assert_eq!(body["fhirVersion"], "6.0.0-ballot4");
     assert_eq!(body["format"][0], "json");
     assert_eq!(body["implementation"]["url"], "http://localhost:8080/fhir");
     assert_eq!(

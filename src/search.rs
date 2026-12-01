@@ -23,6 +23,12 @@ pub(crate) struct ParsedSearchParams {
     pub(crate) sort: Vec<crate::sort::SortKey>,
     /// The decoded and validated opaque `_after_id` cursor, if present.
     pub(crate) sort_cursor: Option<Vec<crate::sort::SortCursorValue>>,
+    /// `_include` / `_revinclude` specifications.
+    pub(crate) includes: Vec<crate::include::IncludeSpec>,
+    /// The include parameters as received, repeated in paging links. They
+    /// do not change which resources match, so they are not part of the
+    /// cursor fingerprint (`canonical_filters`).
+    pub(crate) include_params: Vec<(String, String)>,
 }
 
 pub(crate) struct SearchPage {
@@ -49,6 +55,7 @@ pub(crate) fn build_search_bundle(
     page: SearchPage,
     total: i64,
     resources: Vec<StoredResource>,
+    included: crate::include::Included,
     filters: &[(String, String)],
 ) -> Value {
     let base_url = base_url.trim_end_matches('/');
@@ -73,7 +80,7 @@ pub(crate) fn build_search_bundle(
         }));
     }
 
-    let entry = resources
+    let mut entry = resources
         .into_iter()
         .map(|stored| {
             json!({
@@ -85,6 +92,47 @@ pub(crate) fn build_search_bundle(
             })
         })
         .collect::<Vec<_>>();
+    entry.extend(included.resources.into_iter().map(|found| {
+        let full_url = if found.is_historical {
+            format!(
+                "{base_url}/{}/{}/_history/{}",
+                found.resource_type, found.id, found.version_id
+            )
+        } else {
+            format!("{base_url}/{}/{}", found.resource_type, found.id)
+        };
+        json!({
+            "fullUrl": full_url,
+            "resource": found.resource,
+            "search": {"mode": "include"}
+        })
+    }));
+    let mut warnings = Vec::new();
+    if included.truncated {
+        warnings.push(format!(
+            "included resources were truncated at {} for this page; reduce _count or the inclusions",
+            crate::include::MAX_INCLUDED_RESOURCES
+        ));
+    }
+    if included.rounds_exhausted {
+        warnings.push(format!(
+            ":iterate inclusion stopped after {} rounds; more resources may qualify",
+            crate::include::MAX_INCLUDE_ROUNDS
+        ));
+    }
+    if !warnings.is_empty() {
+        entry.push(json!({
+            "resource": {
+                "resourceType": "OperationOutcome",
+                "issue": warnings.into_iter().map(|diagnostics| json!({
+                    "severity": "warning",
+                    "code": "too-costly",
+                    "diagnostics": diagnostics
+                })).collect::<Vec<_>>()
+            },
+            "search": {"mode": "outcome"}
+        }));
+    }
 
     json!({
         "resourceType": "Bundle",
@@ -179,6 +227,8 @@ pub(crate) fn parse_search_params(
     let mut saw_sort = false;
     let mut sort_raw = None;
     let mut total_values = 0_usize;
+    let mut includes = Vec::new();
+    let mut include_params = Vec::new();
 
     // Look up the search parameters supported for this resource type
     let supported_params = search_params::search_params_for(resource_type);
@@ -227,6 +277,21 @@ pub(crate) fn parse_search_params(
                 return Err(AppError::BadRequest(
                     "_offset is no longer supported; use _after_id cursor pagination".to_owned(),
                 ));
+            }
+            name if name.starts_with("_include") || name.starts_with("_revinclude") => {
+                let spec = crate::include::parse_include(name, &value, resource_type)?.ok_or_else(
+                    || AppError::BadRequest(format!("unsupported parameter '{name}'")),
+                )?;
+                if includes.len() == crate::include::MAX_INCLUDE_SPECS {
+                    return Err(AppError::BadRequest(format!(
+                        "at most {} _include/_revinclude parameters are supported",
+                        crate::include::MAX_INCLUDE_SPECS
+                    )));
+                }
+                if !includes.contains(&spec) {
+                    includes.push(spec);
+                    include_params.push((key, value));
+                }
             }
             param_code => {
                 let (param_code, modifier) = parse_search_parameter_name(param_code)?;
@@ -338,6 +403,8 @@ pub(crate) fn parse_search_params(
         sort_raw,
         sort,
         sort_cursor,
+        includes,
+        include_params,
     })
 }
 
@@ -612,7 +679,13 @@ pub(crate) fn parse_if_none_exist_query(
         ));
     }
 
-    parse_search_params(resource_type, query, search)
+    let params = parse_search_params(resource_type, query, search)?;
+    if !params.includes.is_empty() {
+        return Err(AppError::BadRequest(
+            "If-None-Exist must not contain _include or _revinclude".to_owned(),
+        ));
+    }
+    Ok(params)
 }
 
 #[cfg(test)]
@@ -652,6 +725,7 @@ mod tests {
                     "id": "example"
                 }),
             }],
+            Default::default(),
             &[],
         );
 
@@ -684,6 +758,7 @@ mod tests {
             },
             11,
             vec![],
+            Default::default(),
             &filters,
         );
 

@@ -27,10 +27,26 @@ pub struct CursorKey {
 }
 
 pub fn encode(payload: &CursorPayload, secret: &[u8]) -> Result<String, AppError> {
+    sign(payload, secret)
+}
+
+pub fn decode(value: &str, secret: &[u8]) -> Result<CursorPayload, AppError> {
+    let payload: CursorPayload = verify(value, secret)
+        .ok_or_else(|| AppError::BadRequest("invalid paging cursor".to_owned()))?;
+    if payload.version != 1 || payload.expires_at < chrono::Utc::now().timestamp() {
+        return Err(AppError::BadRequest(
+            "paging cursor is expired or unsupported".to_owned(),
+        ));
+    }
+    Ok(payload)
+}
+
+/// Serialize `payload` as `base64url(json).base64url(HMAC-SHA256)`.
+pub fn sign<T: Serialize>(payload: &T, secret: &[u8]) -> Result<String, AppError> {
     let body = serde_json::to_vec(payload)
-        .map_err(|error| AppError::Internal(format!("failed to encode cursor: {error}")))?;
+        .map_err(|error| AppError::Internal(format!("failed to encode signed token: {error}")))?;
     let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|_| AppError::Internal("invalid cursor signing key".to_owned()))?;
+        .map_err(|_| AppError::Internal("invalid signing key".to_owned()))?;
     mac.update(&body);
     let signature = mac.finalize().into_bytes();
     Ok(format!(
@@ -40,29 +56,16 @@ pub fn encode(payload: &CursorPayload, secret: &[u8]) -> Result<String, AppError
     ))
 }
 
-pub fn decode(value: &str, secret: &[u8]) -> Result<CursorPayload, AppError> {
-    let (body, signature) = value
-        .split_once('.')
-        .ok_or_else(|| AppError::BadRequest("invalid paging cursor".to_owned()))?;
-    let body = URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| AppError::BadRequest("invalid paging cursor".to_owned()))?;
-    let signature = URL_SAFE_NO_PAD
-        .decode(signature)
-        .map_err(|_| AppError::BadRequest("invalid paging cursor".to_owned()))?;
-    let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|_| AppError::Internal("invalid cursor signing key".to_owned()))?;
+/// Verify a token made by [`sign`] and decode its payload. Any malformed,
+/// tampered or undecodable token is the same `None`.
+pub fn verify<T: serde::de::DeserializeOwned>(value: &str, secret: &[u8]) -> Option<T> {
+    let (body, signature) = value.split_once('.')?;
+    let body = URL_SAFE_NO_PAD.decode(body).ok()?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+    let mut mac = HmacSha256::new_from_slice(secret).ok()?;
     mac.update(&body);
-    mac.verify_slice(&signature)
-        .map_err(|_| AppError::BadRequest("invalid paging cursor signature".to_owned()))?;
-    let payload: CursorPayload = serde_json::from_slice(&body)
-        .map_err(|_| AppError::BadRequest("invalid paging cursor".to_owned()))?;
-    if payload.version != 1 || payload.expires_at < chrono::Utc::now().timestamp() {
-        return Err(AppError::BadRequest(
-            "paging cursor is expired or unsupported".to_owned(),
-        ));
-    }
-    Ok(payload)
+    mac.verify_slice(&signature).ok()?;
+    serde_json::from_slice(&body).ok()
 }
 
 #[cfg(test)]

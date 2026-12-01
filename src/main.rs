@@ -96,15 +96,22 @@ async fn main() -> anyhow::Result<()> {
         fhir_server::jwks::spawn_refresh(jwks_cfg.clone(), shutdown_token.clone());
     }
 
+    let store = PgStore::new(pool.clone(), geo_mode).with_fhir_base_url(&config.fhir_base_url)?;
+    let cursor_secret = match config.cursor_secret {
+        Some(secret) => secret,
+        None => Arc::from(store.load_or_create_cursor_secret().await?.into_bytes()),
+    };
+
     let state = AppState {
-        store: PgStore::new(pool.clone(), geo_mode).with_fhir_base_url(&config.fhir_base_url)?,
+        store,
         auth: config.auth.clone(),
         fhir_base_url: config.fhir_base_url,
         search: config.search,
-        everything_cursor_secret: config.everything_cursor_secret,
+        cursor_secret,
         validator: Arc::new(FhirSchemaValidator::new()?),
         cors_allowed_origins: config.cors_allowed_origins.clone(),
         serve_docs: config.serve_docs,
+        trusted_proxy_hops: config.trusted_proxy_hops,
     };
 
     let app = build_router(state);
@@ -150,9 +157,14 @@ async fn main() -> anyhow::Result<()> {
     // the signal arrives (not from server startup), so a wedged request can
     // never stall termination past the configured bound.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_token.clone(), shutdown_tx))
-        .into_future();
+    // Connection info gives the TCP peer address to authentication-failure
+    // logging (see `auth_failures::client_ip`).
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_token.clone(), shutdown_tx))
+    .into_future();
     tokio::pin!(server);
 
     // Supervise the telemetry server while the main server runs. If the

@@ -153,20 +153,82 @@ impl AccessContext {
 // Token verification
 // ---------------------------------------------------------------------------
 
+/// Why a request failed authentication: a small, fixed set so it can label
+/// metrics and logs whatever a client sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// No `Authorization` header.
+    Missing,
+    /// Not a `Bearer` token, or not a decodable JWT.
+    Malformed,
+    Expired,
+    /// The signature (or the algorithm it claims) does not verify.
+    BadSignature,
+    /// JWKS mode: no usable key has the token's `kid`.
+    UnknownKid,
+    /// Signed and current, but a required or configured claim (`sub`, `iss`,
+    /// `aud`, `nbf`, `exp`) is missing or does not match.
+    InvalidClaims,
+    /// The JWKS key store could not be read (a server fault, not the client's).
+    KeyStoreUnavailable,
+}
+
+impl AuthFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed",
+            Self::Expired => "expired",
+            Self::BadSignature => "bad-signature",
+            Self::UnknownKid => "unknown-kid",
+            Self::InvalidClaims => "invalid-claims",
+            Self::KeyStoreUnavailable => "key-store-unavailable",
+        }
+    }
+
+    fn from_jwt_error(error: &jsonwebtoken::errors::Error) -> Self {
+        use jsonwebtoken::errors::ErrorKind;
+        match error.kind() {
+            ErrorKind::ExpiredSignature => Self::Expired,
+            ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm => Self::BadSignature,
+            ErrorKind::InvalidIssuer
+            | ErrorKind::InvalidAudience
+            | ErrorKind::InvalidSubject
+            | ErrorKind::ImmatureSignature
+            | ErrorKind::MissingRequiredClaim(_) => Self::InvalidClaims,
+            _ => Self::Malformed,
+        }
+    }
+}
+
 pub fn extract_access_context(
     headers: &HeaderMap,
     cfg: &AuthConfig,
 ) -> Result<AccessContext, AppError> {
-    let token = headers
+    authenticate(headers, cfg).map_err(|failure| match failure {
+        AuthFailure::KeyStoreUnavailable => {
+            AppError::Internal("JWKS key store lock poisoned".into())
+        }
+        _ => AppError::Unauthorized,
+    })
+}
+
+/// Verify the bearer token and derive the access context, reporting why
+/// verification failed.
+pub fn authenticate(headers: &HeaderMap, cfg: &AuthConfig) -> Result<AccessContext, AuthFailure> {
+    let authorization = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+        .ok_or(AuthFailure::Missing)?;
+    let token = authorization
+        .to_str()
+        .ok()
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(AppError::Unauthorized)?;
+        .ok_or(AuthFailure::Malformed)?;
 
     let claims = match cfg {
         AuthConfig::Static(sc) => {
             decode::<Claims>(token, &sc.decoding_key, &sc.validation)
-                .map_err(|_| AppError::Unauthorized)?
+                .map_err(|error| AuthFailure::from_jwt_error(&error))?
                 .claims
         }
         AuthConfig::Jwks(jc) => verify_with_jwks(token, jc)?,
@@ -175,7 +237,7 @@ pub fn extract_access_context(
     // A subject is required for every protected request.  Tenant-less tokens
     // retain the historical single-tenant behaviour, but tenant-only tokens
     // are not attributable and must not be accepted.
-    let subject_id = claims.sub.ok_or(AppError::Unauthorized)?;
+    let subject_id = claims.sub.ok_or(AuthFailure::InvalidClaims)?;
     let tenant_id = claims.tenant.unwrap_or_else(|| subject_id.clone());
     let scope = claims.scope.as_deref().unwrap_or("");
     let can_read = scope
@@ -202,18 +264,18 @@ pub fn extract_access_context(
 // JWKS-specific verification
 // ---------------------------------------------------------------------------
 
-fn verify_with_jwks(token: &str, cfg: &JwksConfig) -> Result<Claims, AppError> {
-    let header = decode_header(token).map_err(|_| AppError::Unauthorized)?;
-    let kid = header.kid.as_deref().ok_or(AppError::Unauthorized)?;
+fn verify_with_jwks(token: &str, cfg: &JwksConfig) -> Result<Claims, AuthFailure> {
+    let header = decode_header(token).map_err(|_| AuthFailure::Malformed)?;
+    let kid = header.kid.as_deref().ok_or(AuthFailure::Malformed)?;
 
     let key_store = cfg
         .key_store
         .read()
-        .map_err(|_| AppError::Internal("JWKS key store lock poisoned".into()))?;
-    let jwk = key_store.find(kid).ok_or(AppError::Unauthorized)?;
+        .map_err(|_| AuthFailure::KeyStoreUnavailable)?;
+    let jwk = key_store.find(kid).ok_or(AuthFailure::UnknownKid)?;
 
-    let algorithm = algorithm_for_jwk(jwk).ok_or(AppError::Unauthorized)?;
-    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|_| AppError::Unauthorized)?;
+    let algorithm = algorithm_for_jwk(jwk).ok_or(AuthFailure::UnknownKid)?;
+    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|_| AuthFailure::UnknownKid)?;
 
     let mut validation = Validation::new(algorithm);
     validation.validate_exp = true;
@@ -225,7 +287,7 @@ fn verify_with_jwks(token: &str, cfg: &JwksConfig) -> Result<Claims, AppError> {
     }
 
     decode::<Claims>(token, &decoding_key, &validation)
-        .map_err(|_| AppError::Unauthorized)
+        .map_err(|error| AuthFailure::from_jwt_error(&error))
         .map(|td| td.claims)
 }
 
@@ -359,6 +421,49 @@ mod tests {
         assert!(access.can_write);
         assert!(access.can_access_resource_type("Patient"));
         assert!(!access.can_access_resource_type("Observation"));
+    }
+
+    #[test]
+    fn authentication_failures_have_bounded_reasons() {
+        let claims = |sub: Option<&str>, exp: u64| Claims {
+            sub: sub.map(str::to_owned),
+            tenant: None,
+            scope: Some("read".to_owned()),
+            resource_types: None,
+            exp: Some(exp),
+        };
+        let config = make_config();
+        let reason = |headers: &HeaderMap| super::authenticate(headers, &config).unwrap_err();
+
+        assert_eq!(reason(&HeaderMap::new()), super::AuthFailure::Missing);
+        let mut basic = HeaderMap::new();
+        basic.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(reason(&basic), super::AuthFailure::Malformed);
+        assert_eq!(
+            reason(&bearer_headers("not.a.jwt")),
+            super::AuthFailure::Malformed
+        );
+        assert_eq!(
+            reason(&bearer_headers(&encode_claims(&claims(Some("t"), 0)))),
+            super::AuthFailure::Expired
+        );
+        let forged = encode(
+            &Header::default(),
+            &claims(Some("t"), 4_102_444_800),
+            &EncodingKey::from_secret(b"another-secret-another-secret-123"),
+        )
+        .unwrap();
+        assert_eq!(
+            reason(&bearer_headers(&forged)),
+            super::AuthFailure::BadSignature
+        );
+        assert_eq!(
+            reason(&bearer_headers(&encode_claims(&claims(
+                None,
+                4_102_444_800
+            )))),
+            super::AuthFailure::InvalidClaims
+        );
     }
 
     #[test]

@@ -55,11 +55,15 @@ sed -i "s/^appVersion: \"$OLD\"/appVersion: \"$NEW\"/" charts/nissefhir/Chart.ya
 sed -i "s/\"date\": \"[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\"/\"date\": \"$DATE\"/" src/capability.rs
 sed -i "s/\"releaseDate\": \"[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\"/\"releaseDate\": \"$DATE\"/" src/capability.rs
 
-# 7. CHANGELOG.md – insert new section after header
-ENTRY="## [$NEW] - $DATE\n\n### Changed\n\n- (fill in changes)\n"
-sed -i "/^## \[$OLD\]/i\\$ENTRY" CHANGELOG.md
-# Update link references
-sed -i "s|\[$OLD\]: \(.*\)/releases/tag/$OLD|[$NEW]: \1/releases/tag/$NEW\n[$OLD]: \1/releases/tag/$OLD|" CHANGELOG.md
+# 7. CHANGELOG.md – the accumulated "Unreleased" notes become this release,
+#    and a fresh empty "Unreleased" section is opened above them.
+if ! grep -q '^## \[Unreleased\]' CHANGELOG.md; then
+  echo "CHANGELOG.md has no '## [Unreleased]' section to release" >&2
+  exit 1
+fi
+sed -i "s/^## \[Unreleased\]$/## [Unreleased]\n\n## [$NEW] - $DATE/" CHANGELOG.md
+# Add the link reference above the previous release's one.
+sed -i "0,/^\[[0-9][^]]*\]: /s|^\(\[[0-9][^]]*\]: \)|[$NEW]: https://github.com/SINTEF/NisseFHIR/releases/tag/$NEW\n\1|" CHANGELOG.md
 
 echo "Files updated. Review with:  git diff"
 echo ""

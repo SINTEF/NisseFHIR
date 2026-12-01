@@ -1,7 +1,6 @@
 # Core Roadmap
 
-- Add remaining conditional interactions: `If-None-Exist` on create, `If-Match` on delete, and conditional update/delete by search criteria.
-- Expand search support to more resource types and closer FHIR semantics where that materially improves interoperability.
-- Add ND-JSON bulk data export.
-- Run the external E2E harness in CI for both native and Docker modes.
+Done: conditional create (`If-None-Exist`), `If-Match` on update/patch/delete, `_sort`, Patient/Group `$everything`, `_include`/`_revinclude` with `:iterate`, Bulk Data `$export`, the audit trail and authentication-failure metrics and logs, and the E2E harness in CI (native and Docker modes).
+
+- Conditional update and delete by search criteria.
 - Extend secondary validation with more primitive and complex datatype invariants that the JSON Schema does not fully enforce.

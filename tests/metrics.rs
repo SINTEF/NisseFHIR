@@ -409,6 +409,102 @@ async fn metrics_end_to_end() {
         "pool occupancy must be re-sampled, not accumulated across scrapes"
     );
 
+    // --- authentication failures: bounded reasons, never the token ---
+    let expired = common::expired_token("metrics-auth");
+    let forged = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &common::TestClaims {
+            sub: Some("metrics-auth".to_owned()),
+            tenant: None,
+            scope: Some("read".to_owned()),
+            resource_types: None,
+            exp: 4_102_444_800,
+        },
+        &jsonwebtoken::EncodingKey::from_secret(b"another-secret-another-secret-123"),
+    )
+    .unwrap();
+    let attempts = [
+        ("/fhir/Patient", None),
+        (
+            "/fhir/Patient",
+            Some("Basic YWxhZGRpbjpvcGVuc2VzYW1l".to_owned()),
+        ),
+        ("/fhir/Patient", Some("Bearer not.a.jwt".to_owned())),
+        ("/fhir/Patient", Some(format!("Bearer {expired}"))),
+        ("/fhir/Patient", Some(format!("Bearer {forged}"))),
+        // Public: succeeds without a token and is not a failure.
+        ("/fhir/metadata", None),
+    ];
+    for (path, authorization) in attempts {
+        let mut request = Request::builder().method("GET").uri(path);
+        if let Some(authorization) = authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let resp = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let expected = if path == "/fhir/metadata" {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(resp.status(), expected, "{path}");
+    }
+    let response = telemetry
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body3 = String::from_utf8_lossy(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    for (reason, count) in [
+        ("missing", 1.0),
+        ("malformed", 2.0),
+        ("expired", 1.0),
+        ("bad-signature", 1.0),
+    ] {
+        // Earlier traffic in this test may already have failed authentication.
+        let needle = format!(
+            "nissefhir_auth_failures_total{{reason=\"{reason}\",route=\"/fhir/{{resource_type}}\"}}"
+        );
+        let before = if body2.contains(&needle) {
+            metric_value(&body2, &needle)
+        } else {
+            0.0
+        };
+        assert_eq!(metric_value(&body3, &needle) - before, count, "{reason}");
+    }
+    assert!(
+        !body3
+            .lines()
+            .any(|line| line.starts_with("nissefhir_auth_failures_total")
+                && line.contains("metadata")),
+        "public endpoints are not authentication failures"
+    );
+    for secret in [
+        "not.a.jwt",
+        expired.as_str(),
+        forged.as_str(),
+        "metrics-auth",
+    ] {
+        assert!(
+            !body3.contains(secret),
+            "metrics must not carry tokens or identities"
+        );
+    }
+
     // --- other telemetry paths return 404 ---
     for path in ["/metrics/extra", "/health", "/"] {
         let resp = telemetry

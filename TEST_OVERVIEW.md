@@ -2,9 +2,11 @@
 
 ## Current Coverage
 
-Code coverage: **93.04% line**, **91.21% region** (via `cargo llvm-cov`).
+Code coverage was last measured at **93.04% line**, **91.21% region** (via `cargo llvm-cov`, March 2026); remeasure after large changes.
 
-### Unit Tests (339 tests in `src/`)
+Totals on 2026-12-01: **380 unit tests** and **298 integration tests**, all against a real PostgreSQL database.
+
+### Unit Tests (380 tests in `src/`)
 
 - `auth::tests` — JWT validation, scope parsing, resource allow-list case sensitivity, tenant claim precedence, missing-exp rejection, malformed bearer rejection, JWKS missing/unknown kid rejection, dev-mode self-verification.
 - `capability::tests` — Capability statement shape and contract: stable canonical URL, deployment-specific implementation URL, concrete resource types, exact executable search-registry coverage, supported interactions, truthful JWT security metadata, package-derived version, omitted drifting release dates, JSON-only formats, conditional create, and update-as-create.
@@ -14,7 +16,7 @@ Code coverage: **93.04% line**, **91.21% region** (via `cargo llvm-cov`).
 - `search_params::sql::tests` (54 tests) — Comprehensive SQL-generation coverage for all search parameter types: string filters (single/nested/deep/WhereFilter/noop), reference filters (single/nested with and without reference suffix/WhereFilter/noop), date filters (single/nested/WhereFilter), URI filters (single/noop), number filters, quantity filters (value-only/full system+code/code-only), exists filters (true/false/other), token filters (identifier with/without system, nested 2-segment/deep, single-field CodeableConcept/array-of-CodeableConcept, WhereFilter with/without suffix), special/position filters, `push_search_filters` integration with multiple params, composite noop, `safe_array_elements` helper, geospatial `near` parsing and SQL generation, and regression coverage ensuring CodeableConcept token searches use containment-based (`@>`) predicates.
 - `validation::tests` — Schema validator plus secondary datatype checks: accepts minimal and named Patient, minimal Observation with any code string for status, integer boundary values, and fragment canonical values; rejects unknown resource types, additional properties, wrong types, invalid calendar dates/dateTimes, fractional or out-of-range integer fields, invalid positiveInt/unsignedInt values, overflowing integer64 strings, invalid `uri`/`url`/`canonical` values, `ContactPoint.value` without `system`, `Attachment.data` without `contentType`, `Quantity.code` without `system`, and `Period.start > end`. Validator caching and multi-type support.
 
-### Integration Tests (244 tests in `tests/`)
+### Integration Tests (298 tests in `tests/`)
 
 - `auth.rs` — Missing/expired/wrong-secret/missing-exp tokens rejected, read-only/write-only scope enforcement on create/read/PUT, resource type restrictions on create/read, tenant isolation and same-ID-different-tenant coexistence, tenant claim precedence over sub.
 - `bundle.rs` (16 tests) — Transaction Bundle: atomic multi-resource create, rollback on failure (patient not persisted when later entry fails), PUT update through transaction, DELETE through transaction, GET read within transaction, mixed operations (create + update + delete in one transaction), schema validation enforcement. Batch Bundle: independent multi-resource create, partial failure continues processing (failed entries reported inline with OperationOutcome, successful entries persist). Validation: rejects non-Bundle resourceType, rejects unsupported Bundle types (e.g. searchset), requires write scope, empty entries return empty response for both transaction and batch, missing request field rejected, response entries include ETag/Location/lastModified metadata.
@@ -23,39 +25,38 @@ Code coverage: **93.04% line**, **91.21% region** (via `cargo llvm-cov`).
 - `crud.rs` — Create returns 201 with correct headers (ETag, Last-Modified, Location), ignores submitted IDs in favor of server-generated IDs, uses insert-only atomic persistence, database persistence, initial version=1, read-after-create roundtrip, ETag/Last-Modified on read, 404 for nonexistent/wrong-type, update and update-as-create behavior, optional `If-Match` compatibility, stale `If-Match` returns 412, multi-resource-type roundtrip, field preservation on update, healthz, the standard and legacy metadata routes, and a contract check matching advertised interactions to executable routes.
 - `delete.rs` (8 tests) — Delete returns 204, nonexistent returns 404, deleted resource no longer readable, count reduction after delete, write scope required, resource type restriction enforced, tenant isolation on delete, unauthenticated rejection when auth required.
 - `history.rs` (7 tests) — `GET /fhir/{type}/{id}/_history` bundle shape and descending version order, self link and request URL metadata, delete tombstone (`410 Gone`) entries, read-scope enforcement, unauthenticated rejection, resource restriction enforcement, tenant isolation, and 404 for missing resources.
-- `http_config.rs` (8 tests) — Docs route disabled by default, can be enabled, CORS allows only configured origin, CORS rejects unconfigured origin, dev token endpoint mints valid tokens, dev token defaults on empty body, dev token endpoint hidden in static mode, dev-minted tokens authenticate requests.
+- `http_config.rs` (7 tests) — Docs route disabled by default and can be enabled, the OpenAPI document advertises bearer auth for protected routes, docs support gzip compression, CORS allows only configured origins and never reflects others, and no development token endpoint exists.
 - `graceful_shutdown.rs` (runtime test) — Spawns the real server binary, waits for it to accept connections, sends `SIGTERM`, and asserts the process exits cleanly within the bounded grace window. Also covers: metrics enabled (both the main and telemetry listeners accept, `/metrics` serves a Prometheus exposition, and SIGTERM drains both cleanly) and metrics disabled (no telemetry listener opens).
-- `metrics.rs` — Prometheus telemetry end-to-end: `/metrics` serves the `text/plain; version=0.0.4` exposition with all six required application families plus `process_*` series; successful/failing/unmatched requests produce normalized route-template labels; in-flight gauge returns to zero; database pool gauges sum to the current pool size and are re-sampled (not accumulated) across repeated scrapes; concrete FHIR IDs and query values never leak into the output; non-`/metrics` telemetry paths return 404.
+- `metrics.rs` — authentication failures counted by bounded reason (missing, malformed, expired, bad signature), public endpoints not counted, and no tokens or identities in the exposition; Prometheus telemetry end-to-end: `/metrics` serves the `text/plain; version=0.0.4` exposition with all six required application families plus `process_*` series; successful/failing/unmatched requests produce normalized route-template labels; in-flight gauge returns to zero; database pool gauges sum to the current pool size and are re-sampled (not accumulated) across repeated scrapes; concrete FHIR IDs and query values never leak into the output; non-`/metrics` telemetry paths return 404.
 - `patch.rs` (11 tests) — PATCH add/replace/remove field operations, 404 for nonexistent resource, 400 for invalid patch ops, version increment on patch, rejection of resourceType change, write scope required, resource type restriction enforced, optional `If-Match` compatibility, stale `If-Match` returns 412, read-after-patch roundtrip, schema validation of patched result.
 - `search.rs` — Searchset bundle shape and total, cursor pagination with `_count`/`_after_id` and next links, multi-page filtered traversal across a moderate generated dataset, tenant isolation, forbidden resource type, `_count` above limit rejected, legacy `_offset` rejection, Patient search by `name`/`birthdate`/`identifier`, Observation search by `code`/`status`/`subject`, filtered pagination links, unsupported parameter rejection, malformed identifier rejection.
 - `search_extended.rs` (10 tests) — Condition search by `clinical-status`, `code` (SNOMED), `patient` (subject reference), `category`, `onset-date`, and no-match empty bundle. Encounter search by `status`, `subject`, `type` (SNOMED CodeableConcept), and no-match empty bundle.
+- `audit_atomicity.rs`, `audit_result_metadata.rs`, `audit_search.rs`, `audit_search_dates.rs` — audit rows commit atomically with mutations (and mutations fail with `503` instead of committing unaudited), result-count metadata, `GET /fhir/AuditEvent` search, paging and precision-aware date prefixes, `auditlog` scope enforcement.
+- `everything_patient.rs`, `everything_group.rs`, `everything_references.rs` — Patient/Group `$everything`: primary vs. include modes, supporting resources, versioned references, all Patient-compartment branches and Binary attachments, `start`/`end`/`_since`/`_type`, POST `Parameters`, signed cursor paging and tamper rejection, fail-closed type-level operation and forbidden `_type`.
+- `everything_support.rs` — supporting resources at depth one and two (through PractitionerRole) in unfiltered and date-filtered `$everything`, page-by-page loading of full bodies on the date-filtered path, and the shared generated cursor secret.
+- `export.rs` — system, Patient and Group `$export`: manifest shape and media types, the snapshot at `transactionTime` (later updates, creates and deletes are not visible), `_since`, compartment scope, URLs bound to tenant, subject and allow-list, tampering and type checks, parameter validation, and streaming across several keyset batches.
+- `include.rs` — `_include` with and without a target type, `where(resolve() is X)` restrictions, `_revinclude`, `:iterate` in both directions, allow-list filtering and `403` for named forbidden types, include parameters kept in paging links, versioned and dangling references, the round limit's `outcome` entry, and invalid specifications.
+- `search_dates.rs`, `search_sort.rs` — FHIR date-search prefixes and precision, `_sort` keys, deterministic ordering and sort-bound cursors.
+- `trace_privacy.rs` — request logs never contain URIs, query values or identifiers.
 - `validation.rs` (31 tests) — Acceptance of comprehensive Patient/Observation/Organization/Practitioner/Encounter/Condition/Procedure/DiagnosticReport examples. Rejection of extra properties, invalid types, unsupported resource types, invalid path-only resource types, missing resourceType, type mismatch, malformed/truncated/empty JSON, invalid calendar birth dates, invalid positiveInt extension values, invalid identifier URIs, `ContactPoint.value` without `system`, `Quantity.code` without `system`, `Period.start > end`, case-insensitive path matching, multiple validation errors, diagnostics content.
 
 ### External E2E Harness
 
 - `scripts/e2e_examples.py` — Starts real infrastructure, downloads HL7 example data if needed, launches the server in native or Docker mode, then scans both the local `examples/` directory and `references/fhir-test-cases/r5/examples/` by parsing each file's top-level `resourceType`. It validates all resource-bearing JSON files in parallel over real HTTP, classifying each as accepted, schema-invalid, unsupported resource type, or payload-too-large for oversized payloads, and can finish with a CRUD smoke flow.
 
-Current full-scan baseline:
+Current full-scan baseline (`scripts/e2e_baseline.json`), using the pinned FHIR 6.0.0-ballot4 examples archive plus the `fhir-test-cases` R5 examples:
 
-- 2410 example files scanned.
-- 2392 accepted by the current server and bundled schema.
-- 17 rejected with valid `OperationOutcome` schema errors.
-- 0 unsupported resource types in the current archive against the bundled FHIR schema.
+- 2500 example files scanned.
+- 2402 accepted by the current server and bundled schema.
+- 74 rejected with `OperationOutcome` validation errors (57 fail the official ballot4 JSON schema itself; the rest fail the server's secondary datatype checks).
+- 6 unsupported resource types: R5 types removed in R6 (`ClinicalImpression`, `DeviceUseStatement`, `GraphDefinition`, `Linkage`, `MolecularSequence`, `SupplyDelivery`).
+- 3 specification Bundles larger than the 10 MB request limit (`413`).
+- 14 `AuditEvent` examples rejected with `405`: AuditEvents are written by the server only.
 - 1 transport-limited oversized bundle (`profiles-resources.json`, ~45 MB).
 
 ## What Is Missing
 
-- Conditional delete (If-Match headers) and conditional-update-by-search.
-- Search parameters beyond the current slice. Patient supports `name`, `birthdate`, `identifier`; Observation supports `code`, `status`, `subject`; Condition supports `clinical-status`, `code`, `patient`, `category`, `onset-date`; Encounter supports `status`, `subject`, `type`. Other resource-specific filters remain unimplemented.
-- Performance regression tests as part of CI.
-- Query-plan and index assertions for larger cursor-paginated datasets.
-- ND-JSON bulk data export.
-- Automated CI execution of the external E2E harness in both native and Docker modes.
-- Broader FHIR datatype and invariant coverage beyond the current second-pass slice, especially decimal precision and range checks, string length limits, richer URI/canonical rules where the schema is inlined in more places, and additional complex datatype invariants such as `Timing`, `SampledData`, `Range`, and `Ratio`.
-
-## Recommended Next Steps
-
-1. Add remaining conditional interaction support (If-Match on delete, and conditional update/delete by search criteria).
-2. Expand search support to more resource types and closer FHIR semantics where needed.
-3. Wire the external Python E2E harness into CI once the pipeline is added.
-4. Add ND-JSON bulk data export.
+- Conditional update and delete by search criteria.
+- Performance regression tests and query-plan assertions on larger datasets in CI.
+- Broader FHIR datatype and invariant coverage beyond the current second-pass slice: decimal precision and range, string length limits, and complex datatype invariants such as `Timing`, `SampledData`, `Range` and `Ratio`.
+- The upstream validator and JSON Patch test vectors in `references/fhir-test-cases` (see `ideas/fhir-test-cases-followups.md`).

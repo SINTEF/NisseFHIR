@@ -102,43 +102,15 @@ pub struct EverythingCandidate {
     pub is_historical: bool,
 }
 
-pub struct EverythingPage {
-    pub total: i64,
-    pub candidates: Vec<EverythingCandidate>,
-}
-
-/// A page of instance-history versions plus the cursor for the next page.
-pub struct HistoryResults {
-    pub exists: bool,
-    pub versions: Vec<HistoricalResource>,
-    pub next_after_version_id: Option<i64>,
-}
-
-impl PgStore {
-    /// Page a heterogeneous extraction in PostgreSQL. The CTE carries only
-    /// keys and timestamps until after the cursor and LIMIT have been applied;
-    /// JSON resource bodies are fetched solely for the requested page.
-    pub async fn everything_page(
-        &self,
-        tenant_id: &str,
-        patient_ids: &[String],
-        allowed_types: &[String],
-        since: Option<DateTime<Utc>>,
-        after: Option<(&str, &str, i64, bool)>,
-        count: i64,
-    ) -> Result<EverythingPage, AppError> {
-        let (after_type, after_id, after_version, after_rank) = after
-            .map(|(resource_type, id, version, _historical)| {
-                (
-                    Some(resource_type),
-                    Some(id),
-                    version,
-                    i32::from(resource_type != "Patient"),
-                )
-            })
-            .unwrap_or((None, None, 0, 0));
-        let rows = sqlx::query(
-            r#"
+/// Key discovery shared by the `$everything` queries: the seed Patients,
+/// their current compartment members (`primary_keys`), supporting resources
+/// they reference (`support_one`, plus `support_two` through
+/// PractitionerRole), grouped into `keys`. Parameters: `$1` tenant, `$2`
+/// patient ids, `$3` allowed types, `$4` supporting types, `$6` `_since`.
+/// A macro so that `concat!` keeps every query a static string.
+macro_rules! everything_keys_cte {
+    () => {
+        r#"
             WITH seed(patient_id) AS (SELECT unnest($2::text[])),
             primary_keys(resource_type, id, version_id, is_primary) AS (
                 SELECT 'Patient', r.id, NULL::bigint, TRUE
@@ -175,6 +147,81 @@ impl PgStore {
                 WHERE resource_type = ANY($3::text[])
                 GROUP BY resource_type, id, version_id
             ),
+        "#
+    };
+}
+
+/// A resource read by reference: the current version, or a specific
+/// historical version for a version-specific reference.
+#[derive(Debug)]
+pub struct ReferencedResource {
+    pub resource_type: String,
+    pub id: String,
+    pub version_id: i64,
+    pub is_historical: bool,
+    pub last_updated: DateTime<Utc>,
+    pub resource: Value,
+}
+
+/// Which resources a bulk export covers.
+#[derive(Clone, Copy, Debug)]
+pub enum ExportScope<'a> {
+    /// Every resource of the tenant.
+    System,
+    /// The Patient compartment of every Patient.
+    AllPatients,
+    /// The Patient compartments of these Patients.
+    Patients(&'a [String]),
+}
+
+/// An indexed reference from a current resource to a supporting resource.
+#[derive(Debug)]
+pub struct EverythingSupportEdge {
+    pub source_type: String,
+    pub source_id: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub target_version_id: Option<i64>,
+}
+
+pub struct EverythingPage {
+    pub total: i64,
+    pub candidates: Vec<EverythingCandidate>,
+}
+
+/// A page of instance-history versions plus the cursor for the next page.
+pub struct HistoryResults {
+    pub exists: bool,
+    pub versions: Vec<HistoricalResource>,
+    pub next_after_version_id: Option<i64>,
+}
+
+impl PgStore {
+    /// Page a heterogeneous extraction in PostgreSQL. The CTE carries only
+    /// keys and timestamps until after the cursor and LIMIT have been applied;
+    /// JSON resource bodies are fetched solely for the requested page.
+    pub async fn everything_page(
+        &self,
+        tenant_id: &str,
+        patient_ids: &[String],
+        allowed_types: &[String],
+        since: Option<DateTime<Utc>>,
+        after: Option<(&str, &str, i64, bool)>,
+        count: i64,
+    ) -> Result<EverythingPage, AppError> {
+        let (after_type, after_id, after_version, after_rank) = after
+            .map(|(resource_type, id, version, _historical)| {
+                (
+                    Some(resource_type),
+                    Some(id),
+                    version,
+                    i32::from(resource_type != "Patient"),
+                )
+            })
+            .unwrap_or((None, None, 0, 0));
+        let rows = sqlx::query(concat!(
+            everything_keys_cte!(),
+            r#"
             resolved_keys AS (
                 SELECT k.resource_type, k.id, r.version_id, r.last_updated, k.is_primary, FALSE AS is_historical
                 FROM keys k JOIN fhir_resources r ON r.tenant_id = $1 AND r.resource_type = k.resource_type AND r.id = k.id
@@ -209,8 +256,8 @@ impl PgStore {
             LEFT JOIN fhir_resource_history historical ON p.is_historical AND historical.tenant_id = $1 AND historical.resource_type = p.resource_type AND historical.id = p.id AND historical.version_id = p.version_id
             ORDER BY CASE WHEN p.resource_type = 'Patient' THEN 0 ELSE 1 END, p.resource_type, p.id,
                      CASE WHEN p.is_historical THEN p.version_id ELSE 0 END
-            "#,
-        )
+            "#
+        ))
         .bind(tenant_id).bind(patient_ids).bind(allowed_types).bind(crate::everything::SUPPORT_RESOURCE_TYPES)
         .bind(count + 1).bind(since).bind(after_type).bind(after_id).bind(after_version).bind(after_rank)
         .fetch_all(&self.pool).await?;
@@ -255,36 +302,47 @@ impl PgStore {
             resource,
             local_base_url,
         );
-        for reference in references {
-            sqlx::query(
-                r#"
-                INSERT INTO fhir_resource_references (
-                    tenant_id, source_type, source_id, source_version_id,
-                    search_param_code, json_path, target_type, target_id,
-                    target_version_id
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                ON CONFLICT (tenant_id, source_type, source_id, json_path,
-                             target_type, target_id, target_version_id)
-                DO UPDATE SET
-                    source_version_id = EXCLUDED.source_version_id,
-                    search_param_code = CASE
-                        WHEN EXCLUDED.search_param_code = 'patient' THEN 'patient'
-                        ELSE fhir_resource_references.search_param_code
-                    END
-                "#,
-            )
-            .bind(tenant_id)
-            .bind(resource_type)
-            .bind(id)
-            .bind(version_id)
-            .bind(reference.search_param_code)
-            .bind(reference.json_path)
-            .bind(reference.target_type)
-            .bind(reference.target_id)
-            .bind(reference.target_version_id)
-            .execute(&mut **tx)
-            .await?;
+        if references.is_empty() {
+            return Ok(());
         }
+        // One statement for all rows: a resource has one row per reference
+        // search parameter, element and target, often dozens.
+        let mut codes = Vec::with_capacity(references.len());
+        let mut paths = Vec::with_capacity(references.len());
+        let mut target_types = Vec::with_capacity(references.len());
+        let mut target_ids = Vec::with_capacity(references.len());
+        let mut target_versions = Vec::with_capacity(references.len());
+        for reference in references {
+            codes.push(reference.search_param_code);
+            paths.push(reference.json_path);
+            target_types.push(reference.target_type);
+            target_ids.push(reference.target_id);
+            target_versions.push(reference.target_version_id);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO fhir_resource_references (
+                tenant_id, source_type, source_id, source_version_id,
+                search_param_code, json_path, target_type, target_id,
+                target_version_id
+            )
+            SELECT $1, $2, $3, $4, code, path, target_type, target_id, target_version_id
+            FROM unnest($5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[])
+                 AS r(code, path, target_type, target_id, target_version_id)
+            ON CONFLICT DO NOTHING
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(resource_type)
+        .bind(id)
+        .bind(version_id)
+        .bind(codes)
+        .bind(paths)
+        .bind(target_types)
+        .bind(target_ids)
+        .bind(target_versions)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -351,6 +409,38 @@ impl PgStore {
         .is_ok_and(|result| result.is_ok())
     }
 
+    /// The database clock, which also stamps `last_updated`. Bulk export
+    /// snapshots use it so application/database clock skew cannot move
+    /// resources across `transactionTime`.
+    pub async fn database_now(&self) -> Result<DateTime<Utc>, AppError> {
+        Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Return the shared, database-held cursor HMAC key, generating it on
+    /// first use. `ON CONFLICT DO NOTHING` followed by a read makes
+    /// concurrent first starts of several replicas converge on one key.
+    pub async fn load_or_create_cursor_secret(&self) -> Result<String, AppError> {
+        // Two random v4 UUIDs: 244 bits from the OS CSPRNG.
+        let candidate = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        sqlx::query(
+            "INSERT INTO server_state (key, value) VALUES ('cursor_secret', $1) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(candidate)
+        .execute(&self.pool)
+        .await?;
+        let secret: String =
+            sqlx::query_scalar("SELECT value FROM server_state WHERE key = 'cursor_secret'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(secret)
+    }
+
     pub async fn read(
         &self,
         tenant_id: &str,
@@ -378,9 +468,12 @@ impl PgStore {
         }))
     }
 
-    /// Build the heterogeneous Patient compartment plus its bounded forward
-    /// support graph, then resolve current and explicitly versioned targets.
-    pub async fn everything_candidates(
+    /// Keys of a heterogeneous extraction, without resource bodies, for the
+    /// date-filtered `$everything` path. Current primary (compartment) rows
+    /// carry a small projection of their care-date elements instead of the
+    /// full resource; bodies are fetched only for the returned page with
+    /// [`Self::everything_bodies`].
+    pub async fn everything_keys(
         &self,
         tenant_id: &str,
         patient_ids: &[String],
@@ -388,86 +481,49 @@ impl PgStore {
         since: Option<DateTime<Utc>>,
         discovered_limit: i64,
     ) -> Result<Vec<EverythingCandidate>, AppError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
+            everything_keys_cte!(),
             r#"
-            WITH seed(patient_id) AS (SELECT unnest($2::text[])),
-            primary_keys(resource_type, id, version_id, is_primary) AS (
-                SELECT 'Patient', r.id, NULL::bigint, TRUE
-                FROM fhir_resources r
-                JOIN seed s ON s.patient_id = r.id
-                WHERE r.tenant_id = $1 AND r.resource_type = 'Patient'
-                UNION
-                SELECT rr.source_type, rr.source_id, NULL::bigint, TRUE
-                FROM fhir_resource_references rr
-                JOIN seed s ON s.patient_id = rr.target_id
-                JOIN fhir_resources current_source
-                  ON current_source.tenant_id = rr.tenant_id
-                 AND current_source.resource_type = rr.source_type
-                 AND current_source.id = rr.source_id
-                 AND current_source.version_id = rr.source_version_id
-                WHERE rr.tenant_id = $1
-                  AND rr.target_type = 'Patient'
-                  AND rr.search_param_code = 'patient'
-                  AND ($6::timestamptz IS NULL OR current_source.last_updated >= $6)
-            ),
-            support_one(resource_type, id, version_id, is_primary) AS (
-                SELECT rr.target_type, rr.target_id, rr.target_version_id, FALSE
-                FROM fhir_resource_references rr
-                JOIN primary_keys p
-                  ON p.resource_type = rr.source_type AND p.id = rr.source_id
-                WHERE rr.tenant_id = $1
-                  AND rr.target_type = ANY($4::text[])
-                  AND rr.target_type NOT IN ('Patient', 'Group')
-            ),
-            support_two(resource_type, id, version_id, is_primary) AS (
-                SELECT rr.target_type, rr.target_id, rr.target_version_id, FALSE
-                FROM fhir_resource_references rr
-                JOIN support_one s
-                  ON s.resource_type = rr.source_type AND s.id = rr.source_id
-                 AND s.version_id IS NULL
-                WHERE rr.tenant_id = $1
-                  AND s.resource_type = 'PractitionerRole'
-                  AND rr.target_type = ANY($4::text[])
-                  AND rr.target_type NOT IN ('Patient', 'Group')
-            ),
-            all_keys AS (
-                SELECT resource_type, id, version_id, bool_or(is_primary) AS is_primary
-                FROM (
-                    SELECT * FROM primary_keys
-                    UNION ALL SELECT * FROM support_one
-                    UNION ALL SELECT * FROM support_two
-                ) keys
-                WHERE resource_type = ANY($3::text[])
-                GROUP BY resource_type, id, version_id
-            ),
-            resolved AS (
-                SELECT k.resource_type, k.id, r.version_id, r.last_updated,
-                       r.resource, k.is_primary, FALSE AS is_historical
-                FROM all_keys k
-                JOIN fhir_resources r
-                  ON r.tenant_id = $1 AND r.resource_type = k.resource_type
-                 AND r.id = k.id
+            resolved_keys AS (
+                SELECT k.resource_type, k.id, r.version_id, r.last_updated, k.is_primary,
+                       FALSE AS is_historical,
+                       CASE WHEN k.is_primary THEN jsonb_strip_nulls(jsonb_build_object(
+                           'onsetDateTime', r.resource->'onsetDateTime',
+                           'onsetPeriod', r.resource->'onsetPeriod',
+                           'abatementDateTime', r.resource->'abatementDateTime',
+                           'abatementPeriod', r.resource->'abatementPeriod',
+                           'authoredOn', r.resource->'authoredOn',
+                           'dispenseRequest', jsonb_strip_nulls(jsonb_build_object(
+                               'validityPeriod', r.resource#>'{dispenseRequest,validityPeriod}')),
+                           'actualPeriod', r.resource->'actualPeriod',
+                           'plannedStartDate', r.resource->'plannedStartDate',
+                           'plannedEndDate', r.resource->'plannedEndDate',
+                           'effectiveDateTime', r.resource->'effectiveDateTime',
+                           'effectivePeriod', r.resource->'effectivePeriod',
+                           'occurrenceDateTime', r.resource->'occurrenceDateTime',
+                           'occurrencePeriod', r.resource->'occurrencePeriod',
+                           'date', r.resource->'date',
+                           'period', r.resource->'period'
+                       )) ELSE '{}'::jsonb END AS care_dates
+                FROM keys k JOIN fhir_resources r ON r.tenant_id = $1 AND r.resource_type = k.resource_type AND r.id = k.id
                 WHERE k.version_id IS NULL
                 UNION ALL
-                SELECT k.resource_type, k.id, h.version_id, h.last_updated,
-                       h.resource, k.is_primary, TRUE AS is_historical
-                FROM all_keys k
-                JOIN fhir_resource_history h
-                  ON h.tenant_id = $1 AND h.resource_type = k.resource_type
-                 AND h.id = k.id AND h.version_id = k.version_id
+                SELECT k.resource_type, k.id, h.version_id, h.last_updated, k.is_primary,
+                       TRUE AS is_historical, '{}'::jsonb AS care_dates
+                FROM keys k JOIN fhir_resource_history h ON h.tenant_id = $1 AND h.resource_type = k.resource_type AND h.id = k.id AND h.version_id = k.version_id
                 WHERE k.version_id IS NOT NULL AND NOT h.deleted
             )
-            SELECT resource_type, id, version_id, last_updated, resource,
-                   bool_or(is_primary) AS is_primary,
-                   bool_or(is_historical) AS is_historical
-            FROM resolved
+            SELECT resource_type, id, version_id, last_updated,
+                   bool_or(is_primary) AS is_primary, bool_or(is_historical) AS is_historical,
+                   (array_agg(care_dates))[1] AS care_dates
+            FROM resolved_keys
             WHERE resource_type = 'Patient' OR $6::timestamptz IS NULL OR last_updated >= $6
-            GROUP BY resource_type, id, version_id, last_updated, resource
-            ORDER BY CASE WHEN resource_type = 'Patient' THEN 0 ELSE 1 END,
-                     resource_type, id, version_id
+            GROUP BY resource_type, id, version_id, last_updated
+            ORDER BY CASE WHEN resource_type = 'Patient' THEN 0 ELSE 1 END, resource_type, id,
+                     CASE WHEN bool_or(is_historical) THEN version_id ELSE 0 END
             LIMIT $5
-            "#,
-        )
+            "#
+        ))
         .bind(tenant_id)
         .bind(patient_ids)
         .bind(allowed_types)
@@ -484,10 +540,276 @@ impl PgStore {
                 id: row.get("id"),
                 version_id: row.get("version_id"),
                 last_updated: row.get("last_updated"),
-                resource: row.get("resource"),
+                resource: row.get("care_dates"),
                 is_primary: row.get("is_primary"),
                 is_historical: row.get("is_historical"),
             })
+            .collect())
+    }
+
+    /// Indexed references from the given current resources to supporting
+    /// resource types, as `(source_type, source_id, target)` edges.
+    pub async fn everything_support_edges(
+        &self,
+        tenant_id: &str,
+        sources: &[(String, String)],
+    ) -> Result<Vec<EverythingSupportEdge>, AppError> {
+        let (source_types, source_ids): (Vec<&str>, Vec<&str>) = sources
+            .iter()
+            .map(|(resource_type, id)| (resource_type.as_str(), id.as_str()))
+            .unzip();
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT rr.source_type, rr.source_id, rr.target_type, rr.target_id,
+                   rr.target_version_id
+            FROM unnest($2::text[], $3::text[]) AS s(source_type, source_id)
+            JOIN fhir_resource_references rr
+              ON rr.tenant_id = $1 AND rr.source_type = s.source_type AND rr.source_id = s.source_id
+            WHERE rr.target_type = ANY($4::text[])
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(source_types)
+        .bind(source_ids)
+        .bind(crate::everything::SUPPORT_RESOURCE_TYPES)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| EverythingSupportEdge {
+                source_type: row.get("source_type"),
+                source_id: row.get("source_id"),
+                target_type: row.get("target_type"),
+                target_id: row.get("target_id"),
+                target_version_id: row.get("target_version_id"),
+            })
+            .collect())
+    }
+
+    /// Replace the projected `resource` of each candidate with its stored
+    /// body. Candidates whose row disappeared since the key query (deleted
+    /// concurrently) are dropped.
+    pub async fn everything_bodies(
+        &self,
+        tenant_id: &str,
+        candidates: Vec<EverythingCandidate>,
+    ) -> Result<Vec<EverythingCandidate>, AppError> {
+        let keys: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                (
+                    c.resource_type.clone(),
+                    c.id.clone(),
+                    c.is_historical.then_some(c.version_id),
+                )
+            })
+            .collect();
+        let mut bodies: std::collections::HashMap<_, _> = self
+            .read_referenced(tenant_id, &keys)
+            .await?
+            .into_iter()
+            .map(|found| {
+                let version = found.is_historical.then_some(found.version_id);
+                ((found.resource_type, found.id, version), found.resource)
+            })
+            .collect();
+        Ok(candidates
+            .into_iter()
+            .zip(keys)
+            .filter_map(|(mut candidate, key)| {
+                candidate.resource = bodies.remove(&key)?;
+                Some(candidate)
+            })
+            .collect())
+    }
+
+    /// Read the resources named by `(type, id, version)` keys, in key order:
+    /// the current version when `version` is `None`, otherwise that
+    /// historical version. Missing (or deleted) resources are skipped.
+    pub async fn read_referenced(
+        &self,
+        tenant_id: &str,
+        keys: &[(String, String, Option<i64>)],
+    ) -> Result<Vec<ReferencedResource>, AppError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let types: Vec<&str> = keys.iter().map(|key| key.0.as_str()).collect();
+        let ids: Vec<&str> = keys.iter().map(|key| key.1.as_str()).collect();
+        let versions: Vec<Option<i64>> = keys.iter().map(|key| key.2).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT k.resource_type, k.id, k.version_id AS requested_version,
+                   COALESCE(current.version_id, historical.version_id) AS version_id,
+                   COALESCE(current.last_updated, historical.last_updated) AS last_updated,
+                   COALESCE(current.resource, historical.resource) AS resource
+            FROM unnest($2::text[], $3::text[], $4::bigint[])
+                 WITH ORDINALITY AS k(resource_type, id, version_id, ordinality)
+            LEFT JOIN fhir_resources current
+              ON k.version_id IS NULL AND current.tenant_id = $1
+             AND current.resource_type = k.resource_type AND current.id = k.id
+            LEFT JOIN fhir_resource_history historical
+              ON k.version_id IS NOT NULL AND historical.tenant_id = $1
+             AND historical.resource_type = k.resource_type AND historical.id = k.id
+             AND historical.version_id = k.version_id AND NOT historical.deleted
+            WHERE COALESCE(current.resource, historical.resource) IS NOT NULL
+            ORDER BY k.ordinality
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(types)
+        .bind(ids)
+        .bind(versions)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ReferencedResource {
+                resource_type: row.get("resource_type"),
+                id: row.get("id"),
+                version_id: row.get("version_id"),
+                is_historical: row.get::<Option<i64>, _>("requested_version").is_some(),
+                last_updated: row.get("last_updated"),
+                resource: row.get("resource"),
+            })
+            .collect())
+    }
+
+    /// Distinct `(type, id, version)` targets of one reference search
+    /// parameter of the given sources, at most `limit` of them.
+    pub async fn include_targets(
+        &self,
+        tenant_id: &str,
+        source_type: &str,
+        param_code: &str,
+        target_type: Option<&str>,
+        source_ids: &[String],
+        limit: i64,
+    ) -> Result<Vec<(String, String, Option<i64>)>, AppError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT target_type, target_id, target_version_id
+            FROM fhir_resource_references
+            WHERE tenant_id = $1 AND source_type = $2 AND search_param_code = $3
+              AND source_id = ANY($4::text[])
+              AND ($5::text IS NULL OR target_type = $5)
+            ORDER BY target_type, target_id, target_version_id
+            LIMIT $6
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(source_type)
+        .bind(param_code)
+        .bind(source_ids)
+        .bind(target_type)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get("target_type"),
+                    row.get("target_id"),
+                    row.get("target_version_id"),
+                )
+            })
+            .collect())
+    }
+
+    /// Ids of current `source_type` resources whose reference search
+    /// parameter points at any of the given targets (any version), at most
+    /// `limit` of them.
+    pub async fn revinclude_sources(
+        &self,
+        tenant_id: &str,
+        source_type: &str,
+        param_code: &str,
+        target_type: &str,
+        target_ids: &[String],
+        limit: i64,
+    ) -> Result<Vec<String>, AppError> {
+        let ids = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT source_id
+            FROM fhir_resource_references
+            WHERE tenant_id = $1 AND target_type = $2 AND source_type = $3
+              AND search_param_code = $4 AND target_id = ANY($5::text[])
+            ORDER BY source_id
+            LIMIT $6
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(target_type)
+        .bind(source_type)
+        .bind(param_code)
+        .bind(target_ids)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    /// One keyset-ordered batch of a bulk export file: the version of each
+    /// `resource_type` resource that was current at `as_of`, ordered by id
+    /// after `after_id`, skipping resources deleted at that time and, with
+    /// `since`, versions not changed after it. Compartment scopes keep
+    /// Patients by id and other types by their indexed `patient` references.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_batch(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        as_of: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
+        scope: ExportScope<'_>,
+        after_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(String, Value)>, AppError> {
+        let (compartment, patient_ids) = match scope {
+            ExportScope::System => (false, None),
+            ExportScope::AllPatients => (true, None),
+            ExportScope::Patients(ids) => (true, Some(ids)),
+        };
+        let rows = sqlx::query(
+            r#"
+            SELECT s.id, s.resource
+            FROM (
+                SELECT DISTINCT ON (h.id) h.id, h.deleted, h.last_updated, h.resource
+                FROM fhir_resource_history h
+                WHERE h.tenant_id = $1 AND h.resource_type = $2 AND h.last_updated <= $3
+                  AND ($4::text IS NULL OR h.id > $4)
+                ORDER BY h.id, h.version_id DESC
+            ) s
+            WHERE NOT s.deleted
+              AND ($5::timestamptz IS NULL OR s.last_updated > $5)
+              AND (
+                NOT $6
+                OR ($2 = 'Patient' AND ($7::text[] IS NULL OR s.id = ANY($7)))
+                OR ($2 <> 'Patient' AND EXISTS (
+                    SELECT 1 FROM fhir_resource_references rr
+                    WHERE rr.tenant_id = $1 AND rr.source_type = $2 AND rr.source_id = s.id
+                      AND rr.search_param_code = 'patient' AND rr.target_type = 'Patient'
+                      AND ($7::text[] IS NULL OR rr.target_id = ANY($7))
+                ))
+              )
+            ORDER BY s.id
+            LIMIT $8
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(resource_type)
+        .bind(as_of)
+        .bind(after_id)
+        .bind(since)
+        .bind(compartment)
+        .bind(patient_ids)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.get("id"), row.get("resource")))
             .collect())
     }
 

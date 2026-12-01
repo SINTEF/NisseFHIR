@@ -40,12 +40,16 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub fhir_base_url: String,
     pub search: SearchConfig,
-    pub everything_cursor_secret: Arc<[u8]>,
+    /// Explicit HMAC key for operation paging cursors. When unset, the server
+    /// uses a random key generated once and shared through the database.
+    pub cursor_secret: Option<Arc<[u8]>>,
     /// Upper bound, in seconds, that the server will wait for in-flight
     /// requests to drain after a shutdown signal before forcing exit.
     pub shutdown_timeout_secs: u64,
     pub cors_allowed_origins: Vec<HeaderValue>,
     pub serve_docs: bool,
+    /// Number of trusted reverse proxies appending to `X-Forwarded-For`.
+    pub trusted_proxy_hops: usize,
     pub metrics: MetricsConfig,
 }
 
@@ -62,10 +66,11 @@ impl std::fmt::Debug for AppConfig {
             .field("auth", &self.auth)
             .field("fhir_base_url", &self.fhir_base_url)
             .field("search", &self.search)
-            .field("everything_cursor_secret", &"<redacted>")
+            .field("cursor_secret", &"<redacted>")
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("serve_docs", &self.serve_docs)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("metrics", &self.metrics)
             .finish()
     }
@@ -100,10 +105,14 @@ impl AppConfig {
         let fhir_base_url =
             env::var("FHIR_BASE_URL").unwrap_or_else(|_| "http://localhost:8080/fhir".to_owned());
         let search = load_search_config()?;
-        let everything_cursor_secret = load_everything_cursor_secret()?;
+        let cursor_secret = load_cursor_secret()?;
         let auth = load_auth_config()?;
         let cors_allowed_origins = parse_cors_allowed_origins()?;
         let serve_docs = env_flag("SERVE_DOCS");
+        let trusted_proxy_hops = parse_u64_env_var("TRUSTED_PROXY_HOPS")?.unwrap_or(0);
+        if trusted_proxy_hops > 16 {
+            bail!("TRUSTED_PROXY_HOPS must be at most 16");
+        }
         let metrics = load_metrics_config()?;
 
         Ok(Self {
@@ -116,25 +125,27 @@ impl AppConfig {
             auth,
             fhir_base_url,
             search,
-            everything_cursor_secret,
+            cursor_secret,
             shutdown_timeout_secs,
             cors_allowed_origins,
             serve_docs,
+            trusted_proxy_hops: trusted_proxy_hops as usize,
             metrics,
         })
     }
 }
 
-fn load_everything_cursor_secret() -> Result<Arc<[u8]>> {
-    let secret = match load_env_or_file("EVERYTHING_CURSOR_SECRET")? {
-        Some(secret) => secret,
-        None => load_env_or_file("JWT_SECRET")?
-            .context("missing EVERYTHING_CURSOR_SECRET (or JWT_SECRET fallback)")?,
+/// Optional explicit cursor key. It is deliberately not derived from
+/// `JWT_SECRET`: one key per purpose, and asymmetric/JWKS deployments have no
+/// shared secret at all. See `PgStore::load_or_create_cursor_secret`.
+fn load_cursor_secret() -> Result<Option<Arc<[u8]>>> {
+    let Some(secret) = load_env_or_file("CURSOR_SECRET")? else {
+        return Ok(None);
     };
     if secret.len() < 32 {
-        bail!("EVERYTHING_CURSOR_SECRET must be at least 32 characters");
+        bail!("CURSOR_SECRET must be at least 32 characters");
     }
-    Ok(Arc::from(secret.into_bytes()))
+    Ok(Some(Arc::from(secret.into_bytes())))
 }
 
 // ---------------------------------------------------------------------------

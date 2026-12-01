@@ -40,15 +40,23 @@ async fn reference_index_is_atomically_replaced_and_deleted() {
         .unwrap();
 
     let rows = sqlx::query(
-        "SELECT target_type, target_id, source_version_id FROM fhir_resource_references WHERE tenant_id=$1 AND source_type='Observation' AND source_id='o1'"
+        "SELECT target_type, target_id, source_version_id, search_param_code FROM fhir_resource_references WHERE tenant_id=$1 AND source_type='Observation' AND source_id='o1' ORDER BY search_param_code"
     ).bind(tenant).fetch_all(&pool).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get::<String, _>("target_type"), "Patient");
-    assert_eq!(rows[0].get::<String, _>("target_id"), "new");
-    assert_eq!(
-        rows[0].get::<i64, _>("source_version_id"),
-        second_upsert.stored.version_id
-    );
+    // Observation.subject serves both the `patient` and `subject` parameters;
+    // the old target and the external performer are gone.
+    let codes: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("search_param_code"))
+        .collect();
+    assert_eq!(codes, ["patient", "subject"]);
+    for row in &rows {
+        assert_eq!(row.get::<String, _>("target_type"), "Patient");
+        assert_eq!(row.get::<String, _>("target_id"), "new");
+        assert_eq!(
+            row.get::<i64, _>("source_version_id"),
+            second_upsert.stored.version_id
+        );
+    }
 
     store.delete(tenant, "Observation", "o1").await.unwrap();
     let count: i64 = sqlx::query_scalar(
