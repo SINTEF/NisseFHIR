@@ -20,6 +20,7 @@ enum PrimitiveConstraint {
     Date,
     DateTime,
     Instant,
+    Decimal,
     Integer,
     Integer64,
     PositiveInt,
@@ -214,6 +215,7 @@ fn primitive_constraint(
             "#/definitions/date" => Some(PrimitiveConstraint::Date),
             "#/definitions/dateTime" => Some(PrimitiveConstraint::DateTime),
             "#/definitions/instant" => Some(PrimitiveConstraint::Instant),
+            "#/definitions/decimal" => Some(PrimitiveConstraint::Decimal),
             "#/definitions/integer" => Some(PrimitiveConstraint::Integer),
             "#/definitions/integer64" => Some(PrimitiveConstraint::Integer64),
             "#/definitions/positiveInt" => Some(PrimitiveConstraint::PositiveInt),
@@ -253,6 +255,7 @@ fn validate_primitive_constraint(
         PrimitiveConstraint::Date => validate_date_value(instance, path),
         PrimitiveConstraint::DateTime => validate_datetime_value(instance, path),
         PrimitiveConstraint::Instant => validate_instant_value(instance, path),
+        PrimitiveConstraint::Decimal => validate_decimal_value(instance, path),
         PrimitiveConstraint::Integer => validate_integer_value(instance, path),
         PrimitiveConstraint::Integer64 => validate_integer64_value(instance, path),
         PrimitiveConstraint::PositiveInt => validate_positive_int_value(instance, path),
@@ -306,6 +309,54 @@ fn validate_instant_value(instance: &Value, path: &str) -> Option<OperationIssue
             ),
         ))
     }
+}
+
+/// Largest decimal exponent accepted. FHIR's own pattern allows nine exponent
+/// digits, but PostgreSQL cannot store such values (`1e999999` overflows its
+/// numeric type) and no clinical value comes near this bound.
+const MAX_DECIMAL_EXPONENT: i64 = 1_000;
+
+/// The bundled schema declares `decimal` as a JSON number with a pattern, and
+/// JSON Schema applies patterns to strings only, so the digit limits are
+/// checked here against the number as written.
+fn validate_decimal_value(instance: &Value, path: &str) -> Option<OperationIssue> {
+    let text = instance.as_number()?.to_string();
+    if is_valid_fhir_decimal(&text) {
+        None
+    } else {
+        Some(OperationIssue::error(
+            "invalid",
+            format!(
+                "FHIR decimal at instance path '{}' must have at most 18 integer digits, 17 fraction digits and an exponent between -{MAX_DECIMAL_EXPONENT} and {MAX_DECIMAL_EXPONENT}",
+                display_path(path)
+            ),
+        ))
+    }
+}
+
+fn is_valid_fhir_decimal(text: &str) -> bool {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let mantissa = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (mantissa, None),
+    };
+    let digits = |part: &str, max: usize| {
+        (1..=max).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let integer_ok = digits(integer, 18) && (integer == "0" || !integer.starts_with('0'));
+    let fraction_ok = fraction.is_none_or(|fraction| digits(fraction, 17));
+    let exponent_ok = exponent.is_none_or(|exponent| {
+        let unsigned = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        digits(unsigned, 9)
+            && exponent
+                .parse::<i64>()
+                .is_ok_and(|value| value.abs() <= MAX_DECIMAL_EXPONENT)
+    });
+    integer_ok && fraction_ok && exponent_ok
 }
 
 fn validate_integer_value(instance: &Value, path: &str) -> Option<OperationIssue> {
@@ -931,6 +982,47 @@ mod tests {
             .unwrap()
             .extend(value.as_object().unwrap().clone());
         resource
+    }
+
+    #[test]
+    fn decimal_digit_limits_follow_the_fhir_pattern() {
+        for valid in [
+            "0",
+            "-0",
+            "1.50",
+            "0.001",
+            "123456789012345678",
+            "1.12345678901234567",
+            "1.0E+2",
+            "1e-5",
+            "2E1000",
+            "-3e-1000",
+        ] {
+            assert!(
+                super::is_valid_fhir_decimal(valid),
+                "{valid} should be accepted"
+            );
+        }
+        for invalid in [
+            "1234567890123456789",
+            "1.123456789012345678",
+            "01",
+            "1e1001",
+            "1e999999",
+            "1e-999999",
+            "1e1234567890",
+        ] {
+            assert!(
+                !super::is_valid_fhir_decimal(invalid),
+                "{invalid} should be rejected"
+            );
+        }
+
+        let resource: serde_json::Value = serde_json::from_str(
+            r#"{"resourceType":"Observation","status":"final","code":{"text":"x"},"valueQuantity":{"value":1e999999}}"#,
+        )
+        .unwrap();
+        assert!(diagnostics(resource).contains("FHIR decimal"));
     }
 
     #[test]

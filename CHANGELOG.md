@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Decimals keep their written precision. Numbers were parsed as 64-bit floats, so `1.50` was stored and returned as `1.5`, values with more than about 16 significant digits were rounded, and `1.0E+2` became `100.0`; FHIR treats decimal precision as significant.
+- Decimals beyond FHIR's limits (more than 18 integer or 17 fraction digits) or with an exponent beyond ±1000 are rejected with a 400. JSON Schema ignores the `decimal` pattern on numbers, so such values were accepted, and ones PostgreSQL cannot store (`1e999999`) failed with a server error.
 - Read-only JWTs can now submit batch and transaction Bundles containing `GET` entries. Each Bundle entry is authorized by its interaction instead of requiring write access for the Bundle envelope.
 - AuditEvent `date` search now honours the strict/inclusive boundary of `gt`, `ge`, `lt`, and `le` prefixes. Previously `gt` was treated as `ge` and `le` as `lt`, so an event recorded exactly at the supplied timestamp was wrongly included for `gt` and excluded for `le`. Date parsing now shares the generic FHIR date-search implementation (precision-aware intervals, timezone offsets, fractional seconds); repeated lower/upper bounds are intersected rather than overwritten, and contradictory or unsupported ranges fail closed with a `400` response.
 - Sort cursors now keep full timestamp precision, so paging by `_lastUpdated` no longer skips or repeats rows.
