@@ -875,3 +875,59 @@ async fn create_rejects_payload_too_large() {
     let (status, _body) = send_request(app, req).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+/// FHIR decimals keep their precision: `1.50` is not `1.5`, and values with
+/// more significant digits than an `f64` holds must round-trip unchanged.
+#[tokio::test]
+async fn decimal_precision_is_preserved_on_write_and_read() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+
+    let (pool, token) = setup("crud-decimal-precision").await;
+    let app = build_test_app_auth_required(pool);
+    let body = r#"{"resourceType":"Observation","status":"final","code":{"text":"x"},
+        "valueQuantity":{"value":1.50,"unit":"mmol/L"},
+        "component":[{"code":{"text":"pi"},"valueQuantity":{"value":3.14159265358979323}},
+                     {"code":{"text":"exp"},"valueQuantity":{"value":1.0E+2}}]}"#;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/fhir/Observation")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/fhir+json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    let id = location
+        .split("/Observation/")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let response = app
+        .oneshot(get_resource_with_token("Observation", &id, &token))
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for literal in ["1.50", "3.14159265358979323"] {
+        assert!(text.contains(literal), "{literal} lost in {text}");
+    }
+}
