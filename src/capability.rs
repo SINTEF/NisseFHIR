@@ -103,11 +103,17 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
             search_params.push(parameter);
         }
 
+        let search_include: Vec<String> = search_params_for(rt)
+            .iter()
+            .filter(|sp| sp.param_type == SearchParamType::Reference)
+            .map(|sp| format!("{rt}:{}", sp.code))
+            .collect();
         let mut resource = json!({
             "type": rt,
             "interaction": generic_interactions,
             "conditionalCreate": !executable_params.is_empty(),
             "updateCreate": true,
+            "searchInclude": search_include,
             "searchParam": search_params,
             "extension": sort_parameter_extensions(&crate::sort::sortable_keys_for(rt)),
         });
@@ -116,12 +122,20 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
                 "name": "everything",
                 "definition": "http://hl7.org/fhir/OperationDefinition/Patient-everything",
                 "documentation": "Instance-level GET and POST are supported with mandatory bounded paging and signed 15-minute keyset cursors. Type-level invocation fails closed until authorization supplies an explicit Patient set. The nominated Patient is returned even when _type omits Patient. start/end requires _type narrowed to Encounter, Observation, Procedure, Condition, MedicationRequest, DocumentReference, Immunization, Patient, or a documented supporting context type."
+            }, {
+                "name": "export",
+                "definition": "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/patient-export",
+                "documentation": "Bulk Data export of every Patient compartment (GET, NDJSON, _type and _since)."
             }]);
         } else if rt == "Group" {
             resource["operation"] = json!([{
                 "name": "everything",
                 "definition": "http://hl7.org/fhir/OperationDefinition/Group-everything",
                 "documentation": "Instance-level GET and POST are supported for enumerated/actual person Groups of at most 100 local Patient members."
+            }, {
+                "name": "export",
+                "definition": "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/group-export",
+                "documentation": "Bulk Data export of the Group members' Patient compartments (GET, NDJSON, _type and _since)."
             }]);
         }
         resource_entries.push(resource);
@@ -157,7 +171,7 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
             "name": "NisseFHIR",
             "version": version
         },
-        "fhirVersion": "6.0.0-ballot3",
+        "fhirVersion": "6.0.0-ballot4",
         "format": ["json", "application/fhir+json"],
         "patchFormat": ["application/json-patch+json"],
         "rest": [{
@@ -171,7 +185,17 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
                 ],
                 "description": "JWTs are verified with a configured static key or JWKS provider. A tenant claim selects the tenant; without one, sub is used. A subject claim is always required. The scope claim recognizes whitespace-separated read, write, and NisseFHIR-specific auditlog tokens; auditlog alone grants tenant-scoped access only to the read-only server AuditEvent API. missing, empty, or unrecognized scopes grant no permission. Bundle entries are authorized individually according to their HTTP interaction. An optional resource_types claim restricts clinical resource types. SMART discovery, launch contexts, and SMART clinical scopes are not implemented."
             },
+            "documentation": format!(
+                "Type searches accept _include and _revinclude, with :iterate, on any reference search parameter (Source:parameter[:Target]); searchInclude lists each resource's forward inclusions. Included resources are limited to the token's resource types; at most {} are added per page and :iterate follows at most {} hops, with an OperationOutcome entry (search.mode = outcome) when a limit is reached.",
+                crate::include::MAX_INCLUDED_RESOURCES,
+                crate::include::MAX_INCLUDE_ROUNDS - 1
+            ),
             "resource": resource_entries,
+            "operation": [{
+                "name": "export",
+                "definition": "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export",
+                "documentation": "Bulk Data system export (GET, NDJSON, _type and _since). The status URL answers with the manifest immediately; files are streamed on request as of transactionTime and require the same bearer token. Status and file URLs expire after 24 hours."
+            }],
             "interaction": [
                 {"code": "transaction"},
                 {"code": "batch"}
@@ -214,7 +238,7 @@ mod tests {
     #[test]
     fn capability_has_correct_fhir_version() {
         let value = capability_statement("http://localhost:8080/fhir");
-        assert_eq!(value["fhirVersion"], "6.0.0-ballot3");
+        assert_eq!(value["fhirVersion"], "6.0.0-ballot4");
     }
 
     #[test]

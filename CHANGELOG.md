@@ -6,16 +6,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
-- Authorization is now fail-closed when a JWT has no `scope` claim. Previously a valid token lacking `scope` was implicitly granted `read write`, giving full data access by default. Missing, empty, or unrecognized scopes now grant no read or write permission.
-- Read-only JWTs can now submit batch and transaction Bundles containing `GET` entries. Each Bundle entry is authorized by its interaction instead of requiring write access for the Bundle envelope.
-- AuditEvent `date` search now honours the strict/inclusive boundary of `gt`, `ge`, `lt`, and `le` prefixes. Previously `gt` was treated as `ge` and `le` as `lt`, so an event recorded exactly at the supplied timestamp was wrongly included for `gt` and excluded for `le`. Date parsing now shares the generic FHIR date-search implementation (precision-aware intervals, timezone offsets, fractional seconds); repeated lower/upper bounds are intersected rather than overwritten, and contradictory or unsupported ranges fail closed with a `400` response.
+- Schema validation no longer allows memory exhaustion. The validator compiled and cached a full copy of the FHIR schema for every resource type (about 37 MB each), so any token with `write` scope could push the server past 5 GB by posting one resource of each type. A single validator, compiled once and shared by all types, now uses about 58 MB in total.
+- Authorization is fail-closed when a JWT has no `scope` claim. Previously a valid token lacking `scope` was implicitly granted `read write`, giving full data access by default. Missing, empty, or unrecognized scopes now grant no read or write permission.
+- Bundle entries are authorized individually by their interaction; previously Bundles did not check per-entry permissions.
+- HTTP request logs no longer record URIs, query strings, headers or bodies, which could contain personal health information.
+- Updated `rustls` to 0.23.46 and `zip` (a build-time dependency of the Swagger UI) to 9.x to address published advisories.
 
 ### Added
 
+- Audit trail: every authenticated `/fhir` interaction, including each Bundle entry, records a privacy-minimised audit event, written in the same transaction as the change it describes. Tenants read their own trail through `GET /fhir/AuditEvent` with the `auditlog` scope.
+- `Patient/{id}/$everything` and `Group/{id}/$everything` (GET and POST) with `start`, `end`, `_since`, `_type`, `_count` and signed, authorization-bound paging cursors. See `ARCHITECTURE.md`.
+- A reference index (`fhir_resource_references`) with one row per search parameter, element and target, maintained transactionally on every write.
+- Failed authentication is now visible: `nissefhir_auth_failures_total` by bounded reason and route, and a rate-limited structured log with correlation ID, reason, route and client IP (never the token or claimed identity). `TRUSTED_PROXY_HOPS` declares how many reverse proxies may be trusted in `X-Forwarded-For`; by default the header is ignored.
+- Bulk Data `$export` at system, Patient and Group level (`_type`, `_since`, NDJSON). Stateless: the status URL carries a signed export description, the manifest is immediate, and files stream the version history as of `transactionTime`.
+- `_include` and `_revinclude`, with `:iterate`, on every reference search parameter, bounded per page and authorized against the token's resource types.
+- `_sort` on `_id`, `_lastUpdated` and a curated list of scalar search parameters, with opaque cursors bound to the sort and filters.
+- `_id` search, `:contains` and `:exact` string modifiers, and broader identifier and token search.
+- `If-Match` on `DELETE`, and atomic conditional create (`If-None-Exist`).
+- Precision-aware FHIR date search and paginated instance history.
+- Prometheus metrics on a separate, optional listener; `/readyz` database readiness probe; graceful shutdown with a bounded drain period; configurable PostgreSQL pool sizes and timeouts.
+- `earthdistance` is optional: `near` search falls back to a pure-SQL implementation when the extension cannot be installed.
+- Request media types are validated (`415`/`406` with an `OperationOutcome`).
+- Optional `CURSOR_SECRET` for signing `$everything` cursors and `$export` URLs. When unset, a random key is generated once and stored in the database, so every replica shares it.
+- Dependabot configuration for Cargo, GitHub Actions and the Docker base image.
 - Helm chart: `values.schema.json` rejects unsupported enum values (`config.jwtMode`, `config.jwtSecret.delivery`) and out-of-range metrics ports before installation, and requires an absolute `mountPath` when `delivery=file`. Render-time guards now also reject `delivery=file` with a relative `mountPath` and `cnpg.enabled=false` without any database source (`externalDatabase`, or `DATABASE_URL`/`DATABASE_URL_FILE` via `extraEnv`). An explicit `config.jwtSecret.existingSecret.name` now takes precedence over `create=true` so the documented commands never silently use a generated Secret. CI runs `helm lint` and the chart render tests.
 - Helm chart: optional `podDisruptionBudget` (minAvailable or maxUnavailable) to protect against voluntary disruptions taking down all replicas at once.
+
+### Changed
+
+- The CapabilityStatement advertises FHIR `6.0.0-ballot4`, the version of the bundled JSON schema (it previously claimed `6.0.0-ballot3`).
+- `POST` ignores client-supplied ids and always assigns a server id.
+- The E2E harness uses the immutable FHIR 6.0.0-ballot4 examples archive instead of the continuously changing `build.fhir.org` snapshot, whose checksum changes without notice.
+- The reference-only `references/fhir-reference-repository` and `references/rusty-valkey-forward-auth` submodules are no longer checked out by recursive clones (`update = none`); fetch them with `git submodule update --init --checkout <path>`.
+- The Rust toolchain is pinned in `rust-toolchain.toml`.
+- `docker-compose.yml` is renamed `compose.yaml`.
+- Licence changed to WTFPL+ (dual-licensed with CeCILL-B).
+
+### Fixed
+
+- Read-only JWTs can now submit batch and transaction Bundles containing `GET` entries. Each Bundle entry is authorized by its interaction instead of requiring write access for the Bundle envelope.
+- AuditEvent `date` search now honours the strict/inclusive boundary of `gt`, `ge`, `lt`, and `le` prefixes. Previously `gt` was treated as `ge` and `le` as `lt`, so an event recorded exactly at the supplied timestamp was wrongly included for `gt` and excluded for `le`. Date parsing now shares the generic FHIR date-search implementation (precision-aware intervals, timezone offsets, fractional seconds); repeated lower/upper bounds are intersected rather than overwritten, and contradictory or unsupported ranges fail closed with a `400` response.
+- Sort cursors now keep full timestamp precision, so paging by `_lastUpdated` no longer skips or repeats rows.
+- The Helm chart's default `jwtMode` and the compose file's advertised base URL were wrong.
 
 ## [0.1.4] - 2026-03-10
 
@@ -77,8 +111,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CORS support with configurable allowed origins.
 - Configurable database timeouts and search limits.
 
-[0.1.4]: https://github.com/SINTEF/NisseFHIR/releases/tag/0.1.4
-[0.1.3]: https://github.com/SINTEF/NisseFHIR/releases/tag/0.1.3
-[0.1.2]: https://github.com/SINTEF/NisseFHIR/releases/tag/0.1.2
-[0.1.1]: https://github.com/SINTEF/NisseFHIR/releases/tag/0.1.1
-[0.1.0]: https://github.com/SINTEF/NisseFHIR/releases/tag/0.1.0
+[0.1.4]: https://github.com/SINTEF/NisseFHIR/releases/tag/nissefhir-0.1.4
+[0.1.3]: https://github.com/SINTEF/NisseFHIR/releases/tag/nissefhir-0.1.3
+[0.1.2]: https://github.com/SINTEF/NisseFHIR/releases/tag/nissefhir-0.1.2
+[0.1.1]: https://github.com/SINTEF/NisseFHIR/releases/tag/nissefhir-0.1.1
+[0.1.0]: https://github.com/SINTEF/NisseFHIR/releases/tag/nissefhir-0.1.0

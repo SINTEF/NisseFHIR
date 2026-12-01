@@ -1,0 +1,37 @@
+version: 2
+
+# The `references/fhir-reference-repository` and
+# `references/rusty-valkey-forward-auth` submodules are marked `update = none`
+# in .gitmodules: they are reading material only, and the pinned HL7 commit
+# contains a nested gitlink without a .gitmodules entry, which made
+# Dependabot's recursive clone fail before any update could run.
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # The Rust toolchain is pinned together in rust-toolchain.toml and the
+  # Dockerfile, so only the runtime base image is left to Dependabot.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: rust

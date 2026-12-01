@@ -397,7 +397,7 @@ async fn execute(
         "count": request.count,
     }))?;
     let cursor_payload = if let Some(cursor) = &request.cursor {
-        let payload = cursor::decode(cursor, &state.everything_cursor_secret)?;
+        let payload = cursor::decode(cursor, &state.cursor_secret)?;
         if payload.operation != operation.cursor_name()
             || payload.context_id != context_id
             || payload.auth_fingerprint != auth_fingerprint
@@ -413,7 +413,7 @@ async fn execute(
         None
     };
     let fast_path = request.start.is_none() && request.end.is_none();
-    let (candidates, database_total) = if fast_path {
+    let (mut candidates, database_total) = if fast_path {
         let after = cursor_payload.as_ref().map(|payload| {
             (
                 payload.after.resource_type.as_str(),
@@ -437,7 +437,7 @@ async fn execute(
     } else {
         let mut candidates = state
             .store
-            .everything_candidates(
+            .everything_keys(
                 &access.tenant_id,
                 &patient_ids,
                 &allowed_types,
@@ -452,7 +452,7 @@ async fn execute(
             ));
         }
         candidates.retain(|candidate| matches_filters(candidate, &request));
-        retain_date_relevant_support(&mut candidates, &state.fhir_base_url)?;
+        retain_date_relevant_support(&state, &access.tenant_id, &mut candidates).await?;
         (candidates, None)
     };
     let discovered_count = candidates.len();
@@ -473,7 +473,20 @@ async fn execute(
     }
     let total = database_total.unwrap_or(candidates.len() as i64);
     let end = (offset + request.count as usize).min(candidates.len());
-    let page = &candidates[offset..end];
+    let has_next = (fast_path && candidates.len() > request.count as usize)
+        || (!fast_path && end < candidates.len());
+    let page_keys: Vec<_> = candidates.drain(offset..end).collect();
+    let next_after = page_keys.last().map(candidate_cursor_key);
+    // The fast path already carries bodies; the date-filtered path discovered
+    // keys and care-date projections only, so load bodies for this page now.
+    let page = if fast_path {
+        page_keys
+    } else {
+        state
+            .store
+            .everything_bodies(&access.tenant_id, page_keys)
+            .await?
+    };
     let self_url = operation_url(
         &state,
         operation,
@@ -482,22 +495,17 @@ async fn execute(
         request.cursor.as_deref(),
     )?;
     let mut links = vec![json!({"relation":"self", "url":self_url})];
-    if (fast_path && candidates.len() > request.count as usize)
-        || (!fast_path && end < candidates.len())
-    {
+    if has_next {
         let payload = cursor::CursorPayload {
             version: 1,
             operation: operation.cursor_name().to_owned(),
             context_id: context_id.clone(),
             auth_fingerprint,
             filters_fingerprint,
-            after: candidate_cursor_key(
-                page.last()
-                    .expect("a next page requires a non-empty current page"),
-            ),
+            after: next_after.expect("a next page requires a non-empty current page"),
             expires_at: Utc::now().timestamp() + CURSOR_LIFETIME_SECONDS,
         };
-        let cursor = cursor::encode(&payload, &state.everything_cursor_secret)?;
+        let cursor = cursor::encode(&payload, &state.cursor_secret)?;
         links.push(json!({
             "relation":"next",
             "url": operation_url(&state, operation, &context_id, &request, Some(&cursor))?
@@ -573,48 +581,60 @@ fn candidate_cursor_key(candidate: &EverythingCandidate) -> cursor::CursorKey {
     }
 }
 
-fn retain_date_relevant_support(
+/// Keep compartment members and only the supporting resources referenced by
+/// the members that survived date filtering (depth one, plus depth two
+/// through PractitionerRole), using the reference index rather than the
+/// resource bodies, which this path does not load.
+async fn retain_date_relevant_support(
+    state: &AppState,
+    tenant_id: &str,
     candidates: &mut Vec<EverythingCandidate>,
-    fhir_base_url: &str,
 ) -> Result<(), AppError> {
-    let base_url = url::Url::parse(fhir_base_url)
-        .map_err(|error| AppError::Internal(format!("invalid FHIR base URL: {error}")))?;
+    let sources: Vec<(String, String)> = candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate.is_historical
+                && (candidate.is_primary || candidate.resource_type == "PractitionerRole")
+        })
+        .map(|candidate| (candidate.resource_type.clone(), candidate.id.clone()))
+        .collect();
+    let edges = state
+        .store
+        .everything_support_edges(tenant_id, &sources)
+        .await?;
+    let primaries: BTreeSet<(&str, &str)> = candidates
+        .iter()
+        .filter(|candidate| candidate.is_primary)
+        .map(|candidate| (candidate.resource_type.as_str(), candidate.id.as_str()))
+        .collect();
     let mut included = BTreeSet::new();
-    for candidate in candidates.iter().filter(|candidate| candidate.is_primary) {
-        for reference in references::extract_references(
-            &candidate.resource_type,
-            &candidate.resource,
-            Some(&base_url),
-        ) {
-            if SUPPORT_RESOURCE_TYPES.contains(&reference.target_type.as_str()) {
-                included.insert((
-                    reference.target_type,
-                    reference.target_id,
-                    reference.target_version_id,
-                ));
-            }
+    for edge in &edges {
+        if primaries.contains(&(edge.source_type.as_str(), edge.source_id.as_str())) {
+            included.insert((
+                edge.target_type.clone(),
+                edge.target_id.clone(),
+                edge.target_version_id,
+            ));
         }
     }
     // Complete the one curated depth-two support relationship.
-    let depth_two_sources: Vec<_> = candidates
+    let roles: BTreeSet<String> = candidates
         .iter()
         .filter(|candidate| {
             !candidate.is_primary
+                && !candidate.is_historical
                 && candidate.resource_type == "PractitionerRole"
                 && included.contains(&candidate_reference_key(candidate))
         })
-        .map(|candidate| (candidate.resource_type.clone(), candidate.resource.clone()))
+        .map(|candidate| candidate.id.clone())
         .collect();
-    for (resource_type, resource) in depth_two_sources {
-        for reference in references::extract_references(&resource_type, &resource, Some(&base_url))
-        {
-            if SUPPORT_RESOURCE_TYPES.contains(&reference.target_type.as_str()) {
-                included.insert((
-                    reference.target_type,
-                    reference.target_id,
-                    reference.target_version_id,
-                ));
-            }
+    for edge in &edges {
+        if edge.source_type == "PractitionerRole" && roles.contains(&edge.source_id) {
+            included.insert((
+                edge.target_type.clone(),
+                edge.target_id.clone(),
+                edge.target_version_id,
+            ));
         }
     }
     candidates.retain(|candidate| {
@@ -668,7 +688,7 @@ fn allowed_types(access: &AccessContext, requested: Option<&BTreeSet<String>>) -
     result.into_iter().collect()
 }
 
-async fn group_patient_ids(
+pub(crate) async fn group_patient_ids(
     state: &AppState,
     access: &AccessContext,
     id: &str,
@@ -897,7 +917,7 @@ fn has_care_date_rule(resource_type: &str) -> bool {
     )
 }
 
-fn fingerprint(value: &Value) -> Result<String, AppError> {
+pub(crate) fn fingerprint(value: &Value) -> Result<String, AppError> {
     let bytes = serde_json::to_vec(value).map_err(|error| {
         AppError::Internal(format!("failed to fingerprint cursor context: {error}"))
     })?;

@@ -1,11 +1,14 @@
 pub mod audit;
 pub mod auth;
+pub mod auth_failures;
 pub mod bundle;
 pub mod capability;
 pub mod config;
 pub mod error;
 pub mod everything;
+pub mod export;
 pub mod fhir;
+pub mod include;
 pub mod jwks;
 pub mod media_type;
 pub mod metrics;
@@ -65,11 +68,20 @@ pub struct AppState {
     pub fhir_base_url: String,
     pub search: SearchConfig,
     /// HMAC key used for short-lived, authorization-bound operation cursors.
-    pub everything_cursor_secret: Arc<[u8]>,
+    pub cursor_secret: Arc<[u8]>,
     pub validator: Arc<FhirSchemaValidator>,
     pub cors_allowed_origins: Vec<header::HeaderValue>,
     pub serve_docs: bool,
+    /// Reverse proxies trusted to append the client address to
+    /// `X-Forwarded-For` (`TRUSTED_PROXY_HOPS`); 0 trusts none.
+    pub trusted_proxy_hops: usize,
 }
+
+/// Marks a response whose `application/json` content type must not be
+/// relabelled `application/fhir+json` (the Bulk Data manifest is not a FHIR
+/// resource).
+#[derive(Clone, Copy, Debug)]
+pub struct KeepContentType;
 
 /// Server-generated request identifier shared by tracing and persisted audit
 /// records. It is deliberately never accepted from caller-controlled headers.
@@ -175,15 +187,30 @@ async fn correlation_id_middleware(
 }
 
 /// Append one privacy-minimised record for every authenticated FHIR API
-/// interaction. Authentication failures are deliberately excluded because no
-/// trustworthy subject/tenant exists. Audit failures on error responses are
-/// best effort; a successful response is withheld if its audit write fails.
+/// interaction. Authentication failures have no trustworthy subject/tenant,
+/// so they are reported through `auth_failures` (metric and rate-limited log)
+/// instead. Audit failures on error responses are best effort; a successful
+/// response is withheld if its audit write fails.
 async fn audit_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut request: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    let access = crate::auth::extract_access_context(request.headers(), &state.auth).ok();
+    let authentication = crate::auth::authenticate(request.headers(), &state.auth);
+    // Resolve what an authentication failure report needs before the request
+    // is consumed; only rejected requests are reported (see below).
+    let auth_failure = authentication.as_ref().err().map(|failure| {
+        (
+            *failure,
+            request
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .map_or("<unmatched>", |route| route.as_str())
+                .to_owned(),
+            crate::auth_failures::client_ip(&request, state.trusted_proxy_hops),
+        )
+    });
+    let access = authentication.ok();
     let correlation = request
         .extensions()
         .get::<CorrelationId>()
@@ -203,6 +230,13 @@ async fn audit_middleware(
     let (interaction, action, resource_type, resource_id, row_kind) =
         audit_request_shape(&method, &path);
     let response = next.run(request).await;
+    // Public endpoints such as `/fhir/metadata` succeed without a token; a
+    // failure is only reported when the request was actually rejected.
+    if response.status() == axum::http::StatusCode::UNAUTHORIZED
+        && let Some((failure, route, client_ip)) = auth_failure
+    {
+        crate::auth_failures::record(failure, &route, correlation.0, client_ip);
+    }
     if let Some(access) = access.filter(|_| path.starts_with("/fhir")) {
         let status = response.status().as_u16();
         let outcome = if status < 400 {
@@ -280,6 +314,27 @@ fn audit_request_shape(
     } else {
         None
     };
+    // Export URLs carry a signed token: never record it as a resource id.
+    match parts.first() {
+        Some(&"$export-status") => {
+            let interaction = if method == "DELETE" {
+                "export-cancel"
+            } else {
+                "export-status"
+            };
+            return (interaction, 'E', None, None, "standalone");
+        }
+        Some(&"$export-file") => {
+            let file_type = parts.get(2).map(|value| (*value).to_owned());
+            return ("export-file", 'R', file_type, None, "standalone");
+        }
+        _ => {}
+    }
+    if parts.last() == Some(&"$export") {
+        let context_id = (parts.len() >= 3).then(|| parts[1].to_owned());
+        let export_type = (parts.len() >= 2).then(|| parts[0].to_owned());
+        return ("export", 'E', export_type, context_id, "standalone");
+    }
     if parts.last() == Some(&"$everything") {
         let interaction = if parts.first() == Some(&"Group") {
             "group-everything"
@@ -310,6 +365,29 @@ fn audit_request_shape(
 #[cfg(test)]
 mod operation_audit_tests {
     use super::audit_request_shape;
+
+    #[test]
+    fn export_routes_never_record_the_signed_token() {
+        let status = audit_request_shape("GET", "/fhir/$export-status/secret.token");
+        assert_eq!(
+            (status.0, status.2, status.3),
+            ("export-status", None, None)
+        );
+        let cancel = audit_request_shape("DELETE", "/fhir/$export-status/secret.token");
+        assert_eq!(cancel.0, "export-cancel");
+        let file = audit_request_shape("GET", "/fhir/$export-file/secret.token/Patient");
+        assert_eq!(
+            (file.0, file.2.as_deref(), file.3),
+            ("export-file", Some("Patient"), None)
+        );
+        let group = audit_request_shape("GET", "/fhir/Group/g1/$export");
+        assert_eq!(
+            (group.0, group.2.as_deref(), group.3.as_deref()),
+            ("export", Some("Group"), Some("g1"))
+        );
+        let system = audit_request_shape("GET", "/fhir/$export");
+        assert_eq!((system.0, system.2, system.3), ("export", None, None));
+    }
 
     #[test]
     fn everything_routes_have_dedicated_audit_interactions() {
@@ -442,13 +520,18 @@ async fn fhir_content_type(
 ) -> axum::response::Response {
     let is_fhir_path =
         request.uri().path().starts_with("/fhir") || request.uri().path() == "/metadata";
-    if is_fhir_path && let Err(err) = crate::media_type::validate_accept(request.headers()) {
+    // Bulk export files are NDJSON, negotiated by the export itself.
+    let is_export_file = request.uri().path().starts_with("/fhir/$export-file/");
+    if is_fhir_path
+        && !is_export_file
+        && let Err(err) = crate::media_type::validate_accept(request.headers())
+    {
         let mut response = err.into_response();
         set_fhir_content_type(&mut response);
         return response;
     }
     let mut response = next.run(request).await;
-    if is_fhir_path {
+    if is_fhir_path && response.extensions().get::<KeepContentType>().is_none() {
         set_fhir_content_type(&mut response);
     }
     response

@@ -2,24 +2,25 @@
 
 Lightweight FHIR 6.0 server implementation in Rust.
 
-## Implemented in this milestone
+## Overview
 
 - JSON-only API
-- PostgreSQL-backed storage (`JSONB`)
+- PostgreSQL-backed storage (`JSONB`), partitioned by resource type, with version history
 - Multi-tenant context from JWT (`tenant`/`sub` claim)
 - Mandatory bearer-token authentication with configurable JWT verification
-- FHIR JSON Schema validation backed by the bundled `fhir.schema.json`
-- FHIR `OperationOutcome` error responses for auth and request validation failures
+- FHIR JSON Schema validation backed by the bundled `fhir.schema.json` (6.0.0-ballot4)
+- FHIR `OperationOutcome` error responses
 - Endpoints:
-  - `GET /healthz`
-  - `GET /fhir/metadata` (standard `[base]/metadata` endpoint)
-  - `GET /metadata` (temporary legacy alias)
-  - `POST /fhir/:resource_type`
-  - `GET /fhir/:resource_type/:id`
-  - `GET /fhir/:resource_type/:id/_history`
-  - `PUT /fhir/:resource_type/:id`
-  - `DELETE /fhir/:resource_type/:id`
-  - `GET /fhir/:resource_type` with `_count` and `_after_id`
+  - `GET /healthz` (liveness) and `GET /readyz` (database readiness)
+  - `GET /fhir/metadata` (standard `[base]/metadata` endpoint) and `GET /metadata` (temporary legacy alias)
+  - `POST /fhir` (batch and transaction Bundles)
+  - `POST /fhir/{type}` (create, with optional `If-None-Exist`)
+  - `GET /fhir/{type}` (search, with `_count`, `_sort` and cursor paging)
+  - `GET`, `PUT`, `PATCH` (JSON Patch) and `DELETE /fhir/{type}/{id}` (with optional `If-Match`)
+  - `GET /fhir/{type}/{id}/_history`
+  - `GET`/`POST /fhir/Patient/{id}/$everything` and `/fhir/Group/{id}/$everything`
+  - `GET /fhir/AuditEvent` and `GET /fhir/AuditEvent/{id}` (server-generated audit trail, `auditlog` scope, read-only)
+  - `GET /metrics` on the separate telemetry listener when metrics are enabled
 
 ## Environment
 
@@ -35,6 +36,8 @@ Lightweight FHIR 6.0 server implementation in Rust.
 - `SEARCH_MAX_COUNT` (default: `2048`)
 - `CORS_ALLOWED_ORIGINS` (optional comma-separated origin allowlist; unset means no cross-origin access)
 - `SERVE_DOCS` (default: `false`; set to `true` to expose `/docs` with vendored Swagger UI assets)
+- `TRUSTED_PROXY_HOPS` (default: `0`, at most `16`): number of reverse proxies in front of the server that append the client address to `X-Forwarded-For`. With `0` the header is ignored and the TCP peer address is used, because any client can set it. With `N`, the `N`-th entry from the right is the client (for example `1` behind the Helm chart's ingress). Only used for authentication-failure logs.
+- `CURSOR_SECRET` (optional, at least 32 characters; also readable from `CURSOR_SECRET_FILE`): HMAC key for `$everything` paging cursors and `$export` status and file URLs. When unset, the server generates a random key once and stores it in the database (`server_state` table), so every replica accepts the others' cursors without configuration. It is never derived from `JWT_SECRET`.
 
 ### JWT Authentication
 
@@ -156,6 +159,19 @@ Authorization is fail-closed on the `scope` claim:
 - Bundle (batch/transaction) entries are authorized individually by their HTTP interaction. A read-only token can submit a Bundle containing only authorized `GET` entries; write entries require `write`. In a transaction, one forbidden entry rejects the whole transaction. In a batch, it produces an inline `403 Forbidden` entry while other entries continue.
 - `resource_types` additionally restricts which FHIR resource types may be accessed; it never relaxes scope requirements.
 
+## Reference Submodules
+
+`references/` holds reading material for development: the HL7 FHIR source
+repository, the `fhir-test-cases` fixtures and a reference Rust service. Only
+`fhir-test-cases` is used by tooling (the full E2E run). The other two are
+marked `update = none`, so recursive clones (including Dependabot's) skip
+them; fetch them explicitly when needed:
+
+```bash
+git submodule update --init --depth 1 references/fhir-test-cases
+git submodule update --init --checkout references/fhir-reference-repository
+```
+
 ## End-To-End Checks
 
 From the repository root, run the Python E2E harness against the native server, the Docker image, or both:
@@ -182,7 +198,7 @@ What it does:
 
 ## Notes
 
-- Capability statement advertises create/read/history-instance/update/patch/delete/search-type interactions.
+- The CapabilityStatement advertises the create, read, history-instance, update, patch, delete and search-type interactions, plus the `$everything` operations.
 - Collection search uses cursor pagination ordered by resource id by default. Clients request the first page with `_count` and follow the returned `next` link using `_after_id`. Clients can request a different order with `_sort`; see [Sorted search (`_sort`)](#sorted-search-_sort) below.
 - HTTP response compression is enabled through `tower-http` content negotiation. Clients can request compressed FHIR responses with standard `Accept-Encoding` values such as `gzip`, `br`, or `deflate`.
 - Create and update requests validate both the FHIR envelope (`resourceType`, `id`) and the resource-specific JSON Schema definition.
@@ -261,6 +277,139 @@ predicate is expressed directly in the `DELETE` statement's `WHERE` clause
 version mismatch from a missing resource. The same semantics apply to
 standalone endpoints and to Bundle `transaction`/`batch` entries, so both
 paths behave consistently.
+
+## Patient and Group `$everything`
+
+`GET`/`POST /fhir/Patient/{id}/$everything` and
+`GET`/`POST /fhir/Group/{id}/$everything` return a `searchset` Bundle with the
+Patient (or each member Patient of the Group), every resource in their
+Patient compartment (`search.mode = match`), and the supporting resources
+those members reference (`search.mode = include`).
+
+- **Compartment:** resources whose Patient-compartment `patient` reference
+  points at the Patient. See `src/everything/COMPARTMENT_COVERAGE.md`.
+- **Supporting resources:** referenced `Binary`, `Device`, `Location`,
+  `Medication`, `Observation`, `Organization`, `Practitioner`,
+  `PractitionerRole`, `RelatedPerson` and `Specimen`, one hop away, plus a
+  second hop through `PractitionerRole` (its Practitioner and Organization).
+  Version-specific references resolve to that historical version.
+- **Parameters:** `start`, `end`, `_since`, `_type`, `_count` and the
+  server-issued `_cursor`, in the URL or (for `POST`) a `Parameters` body,
+  never both for one name. `start`/`end` filter on each type's documented care
+  date and require `_type` narrowed to types that have one (Encounter,
+  Observation, Procedure, Condition, MedicationRequest, DocumentReference,
+  Immunization) or to supporting types.
+- **Authorization:** `read` scope, plus the token's `resource_types`
+  allow-list on the Patient/Group and on every returned type. Requesting a
+  forbidden type in `_type` fails with `403` instead of returning a
+  silently filtered Bundle.
+- **Paging:** cursors are HMAC-signed, expire after 15 minutes and are bound to
+  the operation, the Patient/Group, the token's tenant, subject and
+  allow-list, and the filters. A cursor replayed in any other context is
+  rejected with `400`.
+- **Limits:** a Group may have at most 100 active members; a date-filtered
+  request may discover at most 10,000 resources before filtering; a page may
+  not exceed 16 MB. Requests beyond these limits fail with `422` and a
+  diagnostic instead of returning partial data. Type-level
+  `Patient/$everything` fails closed with `422`.
+
+### Reference index
+
+Compartment membership and supporting resources are read from
+`fhir_resource_references`, a normalized index of every local reference of
+each current resource, maintained in the same transaction as the write. It
+holds one row per search parameter, element and target, so an element that
+serves several parameters (Observation.subject is both `subject` and
+`patient`) has one row for each; `where(...)` filters and
+`where(resolve() is X)` target restrictions of the search parameter
+expressions are applied when rows are extracted.
+
+## Authentication failures
+
+Requests rejected with `401` have no trustworthy tenant or subject, so they
+are not written to the tenant-facing audit trail. Instead each one:
+
+- increments `nissefhir_auth_failures_total`, labelled only by `reason`
+  (`missing`, `malformed`, `expired`, `bad-signature`, `unknown-kid`,
+  `invalid-claims`) and the route template, so label cardinality stays bounded
+  whatever a client sends;
+- emits a `warn` event `authentication failed` with the correlation ID,
+  reason, route template and client IP (see `TRUSTED_PROXY_HOPS`). Events are
+  rate-limited (10 per second, bursts of 50) and the next logged event reports
+  how many were suppressed.
+
+The token, its claims, any claimed identity and the raw path (which can hold
+resource ids) are never recorded, and the client IP is never a metric label.
+Public endpoints such as `/fhir/metadata` succeed without a token and are not
+counted.
+
+## Bulk Data `$export`
+
+`GET /fhir/$export` (system), `GET /fhir/Patient/$export` (every Patient
+compartment) and `GET /fhir/Group/{id}/$export` (the compartments of the
+Group's members, same Group rules as `$everything`) follow the FHIR Bulk Data
+flow, with `_type`, `_since` and `_outputFormat=application/fhir+ndjson`.
+
+The export is stateless: there are no jobs, workers or stored files.
+
+1. **Kick-off** validates the request and answers `202 Accepted` with a
+   `Content-Location` status URL. The URL carries an HMAC-signed description
+   of the export (tenant, token fingerprint, `transactionTime`, types,
+   `_since`, patient set), signed with the cursor key (see
+   `CURSOR_SECRET`).
+2. **Status** (`GET $export-status/{token}`) answers `200` with the manifest
+   at once, listing a file for each requested type that has resources.
+   `DELETE` answers `202`: there is nothing to cancel.
+3. **Files** (`GET $export-file/{token}/{type}`) stream
+   `application/fhir+ndjson` from the version history: for each resource, the
+   version current at `transactionTime`, skipping resources deleted at that
+   time and, with `_since`, versions not changed after it. Rows are read in
+   keyset-ordered batches, so no single statement runs long and any replica
+   can serve any file.
+
+`transactionTime` is read from the database clock, the clock that stamps
+`last_updated`. Because files are read when downloaded rather than
+materialized at kick-off, a write transaction that started before
+`transactionTime` but commits after a file was downloaded is in neither that
+file nor a later `_since=transactionTime` export; very long write
+transactions should be avoided around exports that feed incremental syncs.
+
+Status and file URLs expire after 24 hours and require a bearer token of the
+same tenant, subject and resource-type allow-list as the kick-off;
+otherwise they answer `404`. Without `_type`, the export covers the types the
+token may read; naming a forbidden type fails with `403`. Compartment exports
+cover Patient and the Patient-compartment types, with membership taken from
+the current reference index. Server AuditEvents are not exported, and
+`_typeFilter` and other parameters are rejected with `400`.
+
+## Included resources (`_include`, `_revinclude`)
+
+`GET /fhir/{type}` accepts `_include` and `_revinclude`, each as
+`SourceType:searchParameter[:TargetType]` on any reference search parameter,
+and their `:iterate` forms.
+
+- `_include=Observation:subject` adds the resources the page's Observations
+  reference through `subject`; `:Patient` restricts the target type.
+  Without `:iterate`, the source type must be the searched type.
+- `_revinclude=Observation:subject` adds the Observations whose `subject`
+  references a resource of the page.
+- `:iterate` specifications also apply to the resources added by inclusion,
+  for example `_include=Observation:performer&_include:iterate=PractitionerRole:practitioner`.
+- Included entries have `search.mode = include`, are never duplicated or
+  repeated as matches, and do not count towards `Bundle.total`. Each page
+  includes the resources for its own matches; paging links keep the include
+  parameters. Version-specific references include that historical version;
+  references to missing resources are skipped.
+- **Authorization:** types reached without being named are limited to the
+  token's `resource_types`; naming a forbidden type (an `_include` target or a
+  `_revinclude` source) fails with `403`.
+- **Limits:** at most 16 include parameters per search, at most 1000
+  included resources per page, and `:iterate` follows at most three hops. When
+  a limit cuts the result, the Bundle ends with an `OperationOutcome` entry
+  (`search.mode = outcome`, severity `warning`). Wildcards (`*`) are rejected.
+
+Inclusions are resolved from the reference index (see
+[Reference index](#reference-index)), so they never parse resource bodies.
 
 ## Sorted search (`_sort`)
 

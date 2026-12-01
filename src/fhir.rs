@@ -35,6 +35,20 @@ pub fn routes() -> Router<AppState> {
             "/fhir/Patient/$everything",
             get(crate::everything::patient_type_get).post(crate::everything::patient_type_post),
         )
+        .route("/fhir/$export", get(crate::export::system_kickoff))
+        .route("/fhir/Patient/$export", get(crate::export::patient_kickoff))
+        .route(
+            "/fhir/Group/{id}/$export",
+            get(crate::export::group_kickoff),
+        )
+        .route(
+            "/fhir/$export-status/{token}",
+            get(crate::export::status).delete(crate::export::cancel),
+        )
+        .route(
+            "/fhir/$export-file/{token}/{resource_type}",
+            get(crate::export::file),
+        )
         .route(
             "/fhir/Group/{id}/$everything",
             get(crate::everything::group_get).post(crate::everything::group_post),
@@ -311,6 +325,7 @@ pub async fn search_resources(
 
     let query = crate::search::parse_query_pairs(query.as_deref().unwrap_or(""));
     let params = crate::search::parse_search_params(&resource_type, query, state.search)?;
+    crate::include::authorize(&access, &params.includes)?;
 
     let results = state
         .store
@@ -334,6 +349,21 @@ pub async fn search_resources(
         )
     });
     let (total, resources) = (results.total, results.resources);
+    let match_ids: Vec<String> = resources.iter().map(|stored| stored.id.clone()).collect();
+    let included = crate::include::resolve(
+        &state.store,
+        &access,
+        &resource_type,
+        &match_ids,
+        &params.includes,
+    )
+    .await?;
+    let link_params: Vec<(String, String)> = params
+        .canonical_filters
+        .iter()
+        .chain(&params.include_params)
+        .cloned()
+        .collect();
 
     let response = Json(crate::search::build_search_bundle(
         &state.fhir_base_url,
@@ -346,7 +376,8 @@ pub async fn search_resources(
         },
         total,
         resources,
-        &params.canonical_filters,
+        included,
+        &link_params,
     ));
 
     let mut response = (StatusCode::OK, response).into_response();
@@ -1209,10 +1240,11 @@ mod tests {
                 default_count: 50,
                 max_count: 500,
             },
-            everything_cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
+            cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
             validator: Arc::new(FhirSchemaValidator::new().expect("validator should load")),
             cors_allowed_origins: Vec::new(),
             serve_docs: false,
+            trusted_proxy_hops: 0,
         });
 
         let token = jsonwebtoken::encode(
@@ -1268,10 +1300,11 @@ mod tests {
                 default_count: 50,
                 max_count: 500,
             },
-            everything_cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
+            cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
             validator: Arc::new(FhirSchemaValidator::new().expect("validator should load")),
             cors_allowed_origins: Vec::new(),
             serve_docs: false,
+            trusted_proxy_hops: 0,
         });
 
         let token = jsonwebtoken::encode(
@@ -1330,10 +1363,11 @@ mod tests {
                 default_count: 50,
                 max_count: 500,
             },
-            everything_cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
+            cursor_secret: Arc::from(TEST_SECRET.as_bytes()),
             validator: Arc::new(FhirSchemaValidator::new().expect("validator should load")),
             cors_allowed_origins: Vec::new(),
             serve_docs: false,
+            trusted_proxy_hops: 0,
         }
     }
 

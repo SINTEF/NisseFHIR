@@ -29,37 +29,66 @@ pub fn extract_references(
     // several resource types.  It is kept separately from the executable
     // search registry so compartment membership never inherits a search
     // generator's "first branch only" limitation.
+    // Every compartment branch targets a Patient (`where(resolve() is
+    // Patient)` or a Reference(Patient)-typed element), so rows pointing at
+    // any other type are not compartment membership.
+    let mut compartment = BTreeSet::new();
     for path in patient_compartment_paths(resource_type) {
         walk_path_owned(resource, path, "$".to_owned(), &mut |value, path| {
-            collect(value, path, Some("patient"), local_base_url, &mut found)
+            collect(
+                value,
+                path,
+                Some("patient"),
+                local_base_url,
+                &mut compartment,
+            )
         });
     }
+    found.extend(
+        compartment
+            .into_iter()
+            .filter(|reference| reference.target_type == "Patient"),
+    );
     for param in search_params_for(resource_type)
         .iter()
         .filter(|param| param.param_type == SearchParamType::Reference)
     {
+        let mut by_param = BTreeSet::new();
         match &param.path {
             JsonPath::Field(path) => {
                 walk_path(resource, path, "$".to_owned(), &mut |value, path| {
-                    collect(value, path, Some(param.code), local_base_url, &mut found)
+                    collect(value, path, Some(param.code), local_base_url, &mut by_param)
                 })
             }
             JsonPath::FieldAlternatives(paths) => {
                 for path in *paths {
                     walk_path(resource, path, "$".to_owned(), &mut |value, path| {
-                        collect(value, path, Some(param.code), local_base_url, &mut found)
+                        collect(value, path, Some(param.code), local_base_url, &mut by_param)
                     });
                 }
             }
-            JsonPath::WhereFilter { base, suffix, .. } => {
-                let mut path = base.to_vec();
-                path.extend_from_slice(suffix);
-                walk_path(resource, &path, "$".to_owned(), &mut |value, path| {
-                    collect(value, path, Some(param.code), local_base_url, &mut found)
+            JsonPath::WhereFilter {
+                base,
+                filter_field,
+                filter_value,
+                suffix,
+            } => {
+                // Apply `base.where(filter_field = 'filter_value').suffix`:
+                // only the matching base elements carry this parameter.
+                walk_path(resource, base, "$".to_owned(), &mut |element, path| {
+                    if element.get(*filter_field).and_then(Value::as_str) == Some(*filter_value) {
+                        walk_path(element, suffix, path, &mut |value, path| {
+                            collect(value, path, Some(param.code), local_base_url, &mut by_param)
+                        });
+                    }
                 });
             }
             _ => {}
         }
+        let restriction = reference_target_restriction(resource_type, param.code);
+        found.extend(by_param.into_iter().filter(|reference| {
+            restriction.is_none_or(|target_type| reference.target_type == target_type)
+        }));
     }
     // Attachment.url is not a Reference. Derive its paths from the checked-in
     // R6 schema so an unrelated URL-valued element (for example
@@ -78,22 +107,82 @@ pub fn extract_references(
     // search parameter. Schema validation rejects arbitrary resource fields,
     // so this walker complements (rather than replaces) the generated paths.
     walk_schema_reference_values(resource, "$".to_owned(), local_base_url, &mut found);
-    let mut deduplicated = BTreeMap::new();
-    for reference in found {
-        let key = (
-            reference.json_path.clone(),
-            reference.target_type.clone(),
-            reference.target_id.clone(),
-            reference.target_version_id,
-        );
-        let existing = deduplicated.entry(key).or_insert_with(|| reference.clone());
-        if reference.search_param_code == Some("patient")
-            || (existing.search_param_code.is_none() && reference.search_param_code.is_some())
-        {
-            *existing = reference;
-        }
-    }
-    deduplicated.into_values().collect()
+    // One row per (search parameter, path, target): an element can serve
+    // several parameters (Observation.subject is both `subject` and
+    // `patient`), and `_include` looks rows up by parameter. Rows found only
+    // by the schema walker (no parameter) are kept when no parameter row
+    // describes the same element and target.
+    let coded: BTreeSet<_> = found
+        .iter()
+        .filter(|reference| reference.search_param_code.is_some())
+        .map(|reference| {
+            (
+                reference.json_path.clone(),
+                reference.target_type.clone(),
+                reference.target_id.clone(),
+                reference.target_version_id,
+            )
+        })
+        .collect();
+    found
+        .into_iter()
+        .filter(|reference| {
+            reference.search_param_code.is_some()
+                || !coded.contains(&(
+                    reference.json_path.clone(),
+                    reference.target_type.clone(),
+                    reference.target_id.clone(),
+                    reference.target_version_id,
+                ))
+        })
+        .collect()
+}
+
+/// The single target type a reference search parameter is restricted to by
+/// `.where(resolve() is X)` in every branch of its FHIRPath expression for
+/// `resource_type`, if any. For example Observation `patient` is restricted
+/// to Patient, while Observation `subject` targets any type.
+pub fn reference_target_restriction(resource_type: &str, code: &str) -> Option<&'static str> {
+    static RESTRICTIONS: LazyLock<BTreeMap<(String, String), Option<String>>> =
+        LazyLock::new(|| {
+            let registry: serde_json::Map<String, Value> =
+                serde_json::from_str(include_str!("../search_registry.json"))
+                    .expect("checked-in search registry must be valid JSON");
+            let mut restrictions: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+            for parameter in registry.values().filter_map(Value::as_array).flatten() {
+                if parameter.get("type").and_then(Value::as_str) != Some("reference") {
+                    continue;
+                }
+                let (Some(code), Some(expression)) = (
+                    parameter.get("code").and_then(Value::as_str),
+                    parameter.get("expression").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                for branch in expression.split('|').map(str::trim) {
+                    let Some((resource_type, _)) = branch.split_once('.') else {
+                        continue;
+                    };
+                    let branch_restriction = branch
+                        .split_once(".where(resolve() is ")
+                        .and_then(|(_, rest)| rest.split_once(')'))
+                        .map(|(target, _)| target.trim().to_owned())
+                        .filter(|target| crate::search_params::is_valid_resource_type(target));
+                    restrictions
+                        .entry((resource_type.to_owned(), code.to_owned()))
+                        .and_modify(|existing| {
+                            if *existing != branch_restriction {
+                                *existing = None;
+                            }
+                        })
+                        .or_insert(branch_restriction);
+                }
+            }
+            restrictions
+        });
+    RESTRICTIONS
+        .get(&(resource_type.to_owned(), code.to_owned()))
+        .and_then(|restriction| restriction.as_deref())
 }
 
 /// Extract all direct Patient-compartment branches from the checked-in R6
@@ -538,7 +627,41 @@ mod tests {
                 .iter()
                 .any(|r| r.search_param_code == Some("performer") && r.target_id == "pr1")
         );
-        assert_eq!(references.len(), 2);
+        // Observation.subject serves both `subject` and `patient`.
+        assert!(
+            references
+                .iter()
+                .any(|r| r.search_param_code == Some("subject") && r.target_id == "p1")
+        );
+        assert_eq!(references.len(), 3);
+    }
+
+    #[test]
+    fn restricted_parameters_only_index_their_target_type() {
+        assert_eq!(
+            super::reference_target_restriction("Observation", "patient"),
+            Some("Patient")
+        );
+        assert_eq!(
+            super::reference_target_restriction("Observation", "subject"),
+            None
+        );
+        let resource = json!({
+            "resourceType":"Observation",
+            "subject":{"reference":"Group/g1"}
+        });
+        let references = extract_references("Observation", &resource, None);
+        assert!(
+            references
+                .iter()
+                .any(|r| r.search_param_code == Some("subject") && r.target_id == "g1")
+        );
+        assert!(
+            references
+                .iter()
+                .all(|r| r.search_param_code != Some("patient")),
+            "a Group subject is not Patient-compartment membership: {references:?}"
+        );
     }
 
     #[test]

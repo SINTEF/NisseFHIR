@@ -33,6 +33,20 @@ curl -s http://localhost:8080/fhir/Patient \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+## Features
+
+- FHIR R6 (6.0.0-ballot4) JSON API, validated against the official JSON Schema.
+- Create, read, update, patch, delete and instance history, with `If-Match` and conditional create.
+- Search on the R6 search parameters with cursor paging, `_sort`, `_include` and `_revinclude`.
+- Batch and transaction Bundles.
+- `Patient/$everything` and `Group/$everything`.
+- Bulk Data `$export` (system, Patient and Group level, NDJSON).
+- Multi-tenant JWT authorization (`read`, `write`, `auditlog` scopes and per-type allow-lists).
+- A built-in, tenant-readable audit trail (`GET /fhir/AuditEvent`).
+- Prometheus metrics, readiness probe and graceful shutdown.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for configuration and behaviour details.
+
 ## Kubernetes Helm Chart
 
 ```bash

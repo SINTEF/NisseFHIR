@@ -35,8 +35,14 @@ BASELINE_FILE = ROOT_DIR / "scripts" / "e2e_baseline.json"
 FHIR_TEST_CASES_DIR = ROOT_DIR / "references" / "fhir-test-cases"
 R5_EXAMPLES_DIR = FHIR_TEST_CASES_DIR / "r5" / "examples"
 
-EXAMPLES_URL = "https://build.fhir.org/examples-json.zip"
-EXAMPLES_SHA256 = "7bbba6b4d9dbd812a93e9dedb97ff0d8bd902525a5e628071a0add302a0700d5"
+# Pin the immutable FHIR 6.0.0-ballot4 release archive, the same release as the
+# bundled fhir.schema.json. build.fhir.org is a continuous build whose content
+# (and therefore checksum) changes without notice.
+EXAMPLES_URL = "https://hl7.org/fhir/6.0.0-ballot4/examples-json.zip"
+EXAMPLES_SHA256 = "33341524776ceb2a0c9711fa076ee6f44327e888050b3f4833113f83a932047a"
+# Resource types the server owns: it records AuditEvents itself and serves
+# them read-only, so client POSTs are rejected with 405 by design.
+SERVER_MANAGED_TYPES = frozenset({"AuditEvent"})
 JWT_SECRET = "e2e-secret-0123456789abcdefghijkl"
 JWT_ALGORITHM = "HS256"
 HOST = "127.0.0.1"
@@ -546,6 +552,9 @@ def post_example_file(
     if status == 413:
         return "payload-too-large", body or {}
 
+    if status == 405 and resource_type in SERVER_MANAGED_TYPES:
+        return "server-managed", {}
+
     if status == 400 and is_operation_outcome(body):
         diagnostics = diagnostics_text(body)
         if "unsupported FHIR resource type" in diagnostics:
@@ -795,6 +804,7 @@ def run_all_examples_validation(base_url: str, mode: str, workers: int) -> None:
     unsupported_count = 0
     transport_limited_count = 0
     payload_too_large_count = 0
+    server_managed_count = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
@@ -826,6 +836,9 @@ def run_all_examples_validation(base_url: str, mode: str, workers: int) -> None:
             elif outcome == "payload-too-large":
                 payload_too_large_count += 1
                 log(f"validated {resolved_type}/{resolved_path.name} -> payload too large (413)")
+            elif outcome == "server-managed":
+                server_managed_count += 1
+                log(f"validated {resolved_type}/{resolved_path.name} -> server-managed type (405)")
             else:
                 failures.append(f"{resolved_type}/{resolved_path.name}: unexpected outcome {outcome}")
 
@@ -866,6 +879,9 @@ def run_all_examples_validation(base_url: str, mode: str, workers: int) -> None:
             elif outcome == "payload-too-large":
                 payload_too_large_count += 1
                 log(f"validated {resolved_type}/{resolved_path.name} -> payload too large (serial retry)")
+            elif outcome == "server-managed":
+                server_managed_count += 1
+                log(f"validated {resolved_type}/{resolved_path.name} -> server-managed type (serial retry)")
             else:
                 failures.append(f"{resolved_type}/{resolved_path.name}: unexpected outcome {outcome}")
 
@@ -882,6 +898,7 @@ def run_all_examples_validation(base_url: str, mode: str, workers: int) -> None:
         "invalid": invalid_count,
         "unsupported": unsupported_count,
         "payload_too_large": payload_too_large_count,
+        "server_managed": server_managed_count,
         "transport_limited": transport_limited_count,
     }
     if actual != expected:
@@ -896,6 +913,7 @@ def run_all_examples_validation(base_url: str, mode: str, workers: int) -> None:
         "validated all scanned examples successfully "
         f"({len(jobs)} files, {accepted_count} accepted, {invalid_count} invalid, "
         f"{unsupported_count} unsupported, {payload_too_large_count} payload-too-large, "
+        f"{server_managed_count} server-managed, "
         f"{transport_limited_count} transport-limited, "
         f"{total_ids} stored ids)"
     )

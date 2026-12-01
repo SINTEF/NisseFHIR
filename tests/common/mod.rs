@@ -89,10 +89,11 @@ pub fn build_test_app_with_geo_mode(
             default_count: 50,
             max_count: 500,
         },
-        everything_cursor_secret: Arc::from(TEST_JWT_SECRET.as_bytes()),
+        cursor_secret: Arc::from(TEST_JWT_SECRET.as_bytes()),
         validator: Arc::clone(&SHARED_VALIDATOR),
         cors_allowed_origins,
         serve_docs,
+        trusted_proxy_hops: 0,
     };
 
     build_router(state)

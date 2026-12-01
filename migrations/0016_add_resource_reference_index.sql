@@ -13,12 +13,16 @@ CREATE TABLE fhir_resource_references (
     target_version_id   BIGINT
 );
 
--- NULL means "current version". PostgreSQL 15's NULLS NOT DISTINCT keeps
--- duplicate ordinary references out without inventing a sentinel version.
+-- One row per (search parameter, element, target): an element can serve
+-- several search parameters (Observation.subject is both `subject` and
+-- `patient`), and `_include` / `_revinclude` look rows up by parameter.
+-- NULL target_version_id means "current version"; NULL search_param_code
+-- marks a reference found only by the schema walker. PostgreSQL 15's
+-- NULLS NOT DISTINCT keeps duplicates out without sentinel values.
 CREATE UNIQUE INDEX fhir_resource_references_identity
     ON fhir_resource_references
     (tenant_id, source_type, source_id, json_path,
-     target_type, target_id, target_version_id) NULLS NOT DISTINCT;
+     target_type, target_id, target_version_id, search_param_code) NULLS NOT DISTINCT;
 
 CREATE INDEX fhir_resource_references_target
     ON fhir_resource_references
@@ -27,3 +31,14 @@ CREATE INDEX fhir_resource_references_target
 CREATE INDEX fhir_resource_references_source
     ON fhir_resource_references
     (tenant_id, source_type, source_id, target_type, target_id);
+
+-- `_include` selects the rows of one parameter for a page of sources.
+CREATE INDEX fhir_resource_references_source_param
+    ON fhir_resource_references
+    (tenant_id, source_type, search_param_code, source_id);
+
+-- `_revinclude` selects the rows of one parameter pointing at a page of
+-- targets.
+CREATE INDEX fhir_resource_references_target_param
+    ON fhir_resource_references
+    (tenant_id, target_type, source_type, search_param_code, target_id);
