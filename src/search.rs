@@ -25,10 +25,12 @@ pub(crate) struct ParsedSearchParams {
     pub(crate) sort_cursor: Option<Vec<crate::sort::SortCursorValue>>,
     /// `_include` / `_revinclude` specifications.
     pub(crate) includes: Vec<crate::include::IncludeSpec>,
-    /// The include parameters as received, repeated in paging links. They
-    /// do not change which resources match, so they are not part of the
-    /// cursor fingerprint (`canonical_filters`).
-    pub(crate) include_params: Vec<(String, String)>,
+    /// Whether to count all matches for `Bundle.total` (`_total`).
+    pub(crate) count_total: bool,
+    /// Result parameters (`_include`, `_revinclude`, `_total`) as received,
+    /// repeated in paging links. They do not change which resources match,
+    /// so they are not part of the cursor fingerprint (`canonical_filters`).
+    pub(crate) link_only_params: Vec<(String, String)>,
 }
 
 pub(crate) struct SearchPage {
@@ -53,7 +55,7 @@ pub(crate) fn build_search_bundle(
     base_url: &str,
     resource_type: &str,
     page: SearchPage,
-    total: i64,
+    total: Option<i64>,
     resources: Vec<StoredResource>,
     included: crate::include::Included,
     filters: &[(String, String)],
@@ -134,13 +136,16 @@ pub(crate) fn build_search_bundle(
         }));
     }
 
-    json!({
+    let mut bundle = json!({
         "resourceType": "Bundle",
         "type": "searchset",
-        "total": total,
         "link": links,
         "entry": entry,
-    })
+    });
+    if let Some(total) = total {
+        bundle["total"] = json!(total);
+    }
+    bundle
 }
 
 pub(crate) fn build_history_bundle(
@@ -228,7 +233,8 @@ pub(crate) fn parse_search_params(
     let mut sort_raw = None;
     let mut total_values = 0_usize;
     let mut includes = Vec::new();
-    let mut include_params = Vec::new();
+    let mut link_only_params = Vec::new();
+    let mut total_mode: Option<String> = None;
 
     // Look up the search parameters supported for this resource type
     let supported_params = search_params::search_params_for(resource_type);
@@ -290,8 +296,24 @@ pub(crate) fn parse_search_params(
                 }
                 if !includes.contains(&spec) {
                     includes.push(spec);
-                    include_params.push((key, value));
+                    link_only_params.push((key, value));
                 }
+            }
+            "_total" => {
+                // A hint (FHIR search `_total`): `none` skips counting;
+                // `estimate` is answered with the exact count.
+                if total_mode.is_some() {
+                    return Err(AppError::BadRequest(
+                        "_total must not be repeated".to_owned(),
+                    ));
+                }
+                if !matches!(value.as_str(), "none" | "estimate" | "accurate") {
+                    return Err(AppError::BadRequest(
+                        "_total must be 'none', 'estimate' or 'accurate'".to_owned(),
+                    ));
+                }
+                total_mode = Some(value.clone());
+                link_only_params.push((key, value));
             }
             param_code => {
                 let (param_code, modifier) = parse_search_parameter_name(param_code)?;
@@ -404,7 +426,8 @@ pub(crate) fn parse_search_params(
         sort,
         sort_cursor,
         includes,
-        include_params,
+        count_total: total_mode.as_deref() != Some("none"),
+        link_only_params,
     })
 }
 
@@ -715,7 +738,7 @@ mod tests {
                 after_id: None,
                 next_after_id: Some("example".to_owned()),
             },
-            2,
+            Some(2),
             vec![StoredResource {
                 id: "example".to_owned(),
                 version_id: 1,
@@ -756,7 +779,7 @@ mod tests {
                 after_id: None,
                 next_after_id: Some("patient-10".to_owned()),
             },
-            11,
+            Some(11),
             vec![],
             Default::default(),
             &filters,

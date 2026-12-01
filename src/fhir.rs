@@ -336,6 +336,7 @@ pub async fn search_resources(
             i64::from(params.count),
             &params.sort,
             params.sort_cursor.as_deref(),
+            params.count_total,
         )
         .await?;
     let next_after_id = results.next_cursor_values.map(|values| {
@@ -349,6 +350,8 @@ pub async fn search_resources(
         )
     });
     let (total, resources) = (results.total, results.resources);
+    // Without a counted total (`_total=none`), audit the matches returned.
+    let result_count = total.unwrap_or(resources.len() as i64);
     let match_ids: Vec<String> = resources.iter().map(|stored| stored.id.clone()).collect();
     let included = crate::include::resolve(
         &state.store,
@@ -361,7 +364,7 @@ pub async fn search_resources(
     let link_params: Vec<(String, String)> = params
         .canonical_filters
         .iter()
-        .chain(&params.include_params)
+        .chain(&params.link_only_params)
         .cloned()
         .collect();
 
@@ -383,9 +386,7 @@ pub async fn search_resources(
     let mut response = (StatusCode::OK, response).into_response();
     response
         .extensions_mut()
-        .insert(crate::audit::AuditResponseMetadata {
-            result_count: total,
-        });
+        .insert(crate::audit::AuditResponseMetadata { result_count });
     Ok(response)
 }
 

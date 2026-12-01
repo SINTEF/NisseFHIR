@@ -67,17 +67,12 @@ pub enum DeleteIfMatchOutcome {
     NotFound,
 }
 
-pub struct SearchResults {
-    pub total: i64,
-    pub resources: Vec<StoredResource>,
-    pub next_after_id: Option<String>,
-}
-
-/// Result of a `_sort`-driven search. Kept separate from [`SearchResults`]
-/// because the pagination cursor for a sorted page is a vector of typed
+/// Result of a type search. The pagination cursor is a vector of typed
 /// column values (see [`crate::sort::SortCursorValue`]), not a single id.
 pub struct SortedSearchResults {
-    pub total: i64,
+    /// The number of matches, or `None` when the client asked not to count
+    /// them (`_total=none`).
+    pub total: Option<i64>,
     pub resources: Vec<StoredResource>,
     pub next_cursor_values: Option<Vec<crate::sort::SortCursorValue>>,
 }
@@ -1173,89 +1168,7 @@ impl PgStore {
         Ok(outcome)
     }
 
-    pub async fn search(
-        &self,
-        tenant_id: &str,
-        resource_type: &str,
-        filters: &[SearchFilter],
-        limit: i64,
-        after_id: Option<&str>,
-    ) -> Result<SearchResults, AppError> {
-        let mut total_query: QueryBuilder<Postgres> =
-            QueryBuilder::new("SELECT count(*) FROM fhir_resources WHERE tenant_id = ");
-        total_query.push_bind(tenant_id);
-        total_query.push(" AND resource_type = ");
-        total_query.push_bind(resource_type);
-        crate::search_params::sql::push_search_filters(&mut total_query, filters, self.geo_mode)?;
-
-        let total = total_query
-            .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
-            .await?;
-
-        if limit <= 0 {
-            return Ok(SearchResults {
-                total,
-                resources: Vec::new(),
-                next_after_id: None,
-            });
-        }
-
-        let mut resource_query: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT id, version_id, last_updated, resource FROM fhir_resources WHERE tenant_id = ",
-        );
-        resource_query.push_bind(tenant_id);
-        resource_query.push(" AND resource_type = ");
-        resource_query.push_bind(resource_type);
-        crate::search_params::sql::push_search_filters(
-            &mut resource_query,
-            filters,
-            self.geo_mode,
-        )?;
-
-        if let Some(after_id) = after_id {
-            resource_query.push(" AND id > ");
-            resource_query.push_bind(after_id);
-        }
-
-        resource_query.push(" ORDER BY id ASC LIMIT ");
-        resource_query.push_bind(limit.saturating_add(1));
-
-        let rows = resource_query.build().fetch_all(&self.pool).await?;
-
-        let mut resources = rows
-            .into_iter()
-            .map(|row| StoredResource {
-                id: row.get::<String, _>("id"),
-                version_id: row.get::<i64, _>("version_id"),
-                last_updated: row.get::<DateTime<Utc>, _>("last_updated"),
-                resource: row.get::<Value, _>("resource"),
-            })
-            .collect::<Vec<_>>();
-
-        let next_after_id = if resources.len() > limit as usize {
-            resources.truncate(limit as usize);
-            resources.last().map(|resource| resource.id.clone())
-        } else {
-            None
-        };
-
-        Ok(SearchResults {
-            total,
-            resources,
-            next_after_id,
-        })
-    }
-
-    /// Search under a client-requested `_sort` order. Kept as a separate
-    /// method from [`PgStore::search`] rather than unifying the two: the
-    /// default (no `_sort`) path is unchanged by task 040 by design, so its
-    /// well-exercised query stays untouched, and this path owns the keyset
-    /// predicate and multi-column `ORDER BY` a sorted page needs instead.
-    ///
-    /// `sort` must be the *effective* sort (see [`crate::sort::effective_sort`]),
-    /// i.e. already including the `_id` tiebreak. `after` is the decoded
-    /// cursor from the previous page, with one value per entry in `sort`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_sorted(
         &self,
         tenant_id: &str,
@@ -1264,18 +1177,30 @@ impl PgStore {
         limit: i64,
         sort: &[crate::sort::SortKey],
         after: Option<&[crate::sort::SortCursorValue]>,
+        count_total: bool,
     ) -> Result<SortedSearchResults, AppError> {
-        let mut total_query: QueryBuilder<Postgres> =
-            QueryBuilder::new("SELECT count(*) FROM fhir_resources WHERE tenant_id = ");
-        total_query.push_bind(tenant_id);
-        total_query.push(" AND resource_type = ");
-        total_query.push_bind(resource_type);
-        crate::search_params::sql::push_search_filters(&mut total_query, filters, self.geo_mode)?;
-
-        let total = total_query
-            .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
-            .await?;
+        // Counting every match is a second scan of the filtered set; skip it
+        // when the client does not use the total.
+        let total = if count_total {
+            let mut total_query: QueryBuilder<Postgres> =
+                QueryBuilder::new("SELECT count(*) FROM fhir_resources WHERE tenant_id = ");
+            total_query.push_bind(tenant_id);
+            total_query.push(" AND resource_type = ");
+            total_query.push_bind(resource_type);
+            crate::search_params::sql::push_search_filters(
+                &mut total_query,
+                filters,
+                self.geo_mode,
+            )?;
+            Some(
+                total_query
+                    .build_query_scalar::<i64>()
+                    .fetch_one(&self.pool)
+                    .await?,
+            )
+        } else {
+            None
+        };
 
         if limit <= 0 {
             return Ok(SortedSearchResults {
