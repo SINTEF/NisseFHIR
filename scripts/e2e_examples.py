@@ -559,7 +559,7 @@ def post_example_file(
         diagnostics = diagnostics_text(body)
         if "unsupported FHIR resource type" in diagnostics:
             return "unsupported", body
-        if outcome_code(body) == "invalid":
+        if outcome_code(body) in ("invalid", "invariant"):
             return "invalid", body
         raise ExampleValidationError(
             f"POST returned unexpected OperationOutcome for {path.name}: {body}"

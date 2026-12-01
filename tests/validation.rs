@@ -314,7 +314,7 @@ async fn rejects_patient_with_contact_point_value_without_system() {
     let (status, body) =
         send_request(app, post_resource_with_token("Patient", &patient, &token)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_operation_outcome(&body, "invalid");
+    assert_operation_outcome(&body, "invariant");
 }
 
 #[tokio::test]
@@ -341,7 +341,7 @@ async fn rejects_observation_with_quantity_code_without_system() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_operation_outcome(&body, "invalid");
+    assert_operation_outcome(&body, "invariant");
 }
 
 #[tokio::test]
@@ -368,7 +368,7 @@ async fn rejects_observation_with_effective_period_start_after_end() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_operation_outcome(&body, "invalid");
+    assert_operation_outcome(&body, "invariant");
 }
 
 #[tokio::test]
