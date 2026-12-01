@@ -29,14 +29,6 @@ enum PrimitiveConstraint {
     UnsignedInt,
 }
 
-#[derive(Clone, Copy)]
-enum ObjectConstraint {
-    Attachment,
-    ContactPoint,
-    Quantity,
-    Period,
-}
-
 pub struct FhirSchemaValidator {
     root_schema: Value,
     /// One validator compiled from the whole bundled schema and shared by
@@ -176,11 +168,7 @@ impl FhirSchemaValidator {
             issues.push(issue);
         }
 
-        if let Some(object_constraint) = object_constraint(schema_ref)
-            && let Some(issue) = validate_object_constraint(object_constraint, instance, path)
-        {
-            issues.push(issue);
-        }
+        collect_invariant_issues(schema_ref, instance, path, issues);
 
         if let Some(all_of) = resolved.get("allOf").and_then(Value::as_array) {
             for child_schema in all_of {
@@ -256,16 +244,6 @@ fn primitive_constraint(
     }
 }
 
-fn object_constraint(schema_ref: Option<&str>) -> Option<ObjectConstraint> {
-    match schema_ref {
-        Some("#/definitions/Attachment") => Some(ObjectConstraint::Attachment),
-        Some("#/definitions/ContactPoint") => Some(ObjectConstraint::ContactPoint),
-        Some("#/definitions/Quantity") => Some(ObjectConstraint::Quantity),
-        Some("#/definitions/Period") => Some(ObjectConstraint::Period),
-        _ => None,
-    }
-}
-
 fn validate_primitive_constraint(
     constraint: PrimitiveConstraint,
     instance: &Value,
@@ -282,19 +260,6 @@ fn validate_primitive_constraint(
         PrimitiveConstraint::Url => validate_url_value(instance, path),
         PrimitiveConstraint::Canonical => validate_canonical_value(instance, path),
         PrimitiveConstraint::UnsignedInt => validate_unsigned_int_value(instance, path),
-    }
-}
-
-fn validate_object_constraint(
-    constraint: ObjectConstraint,
-    instance: &Value,
-    path: &str,
-) -> Option<OperationIssue> {
-    match constraint {
-        ObjectConstraint::Attachment => validate_attachment_object(instance, path),
-        ObjectConstraint::ContactPoint => validate_contact_point_object(instance, path),
-        ObjectConstraint::Quantity => validate_quantity_object(instance, path),
-        ObjectConstraint::Period => validate_period_object(instance, path),
     }
 }
 
@@ -473,69 +438,336 @@ fn validate_unsigned_int_value(instance: &Value, path: &str) -> Option<Operation
     }
 }
 
-fn validate_attachment_object(instance: &Value, path: &str) -> Option<OperationIssue> {
-    let object = instance.as_object()?;
-    if object.contains_key("data") && !object.contains_key("contentType") {
-        Some(OperationIssue::error(
-            "invalid",
-            format!(
-                "Attachment at instance path '{}' must include contentType when data is present",
-                display_path(path)
+const UCUM: &str = "http://unitsofmeasure.org";
+
+/// Error-severity invariants of FHIR complex datatypes that the JSON Schema
+/// cannot express, keyed by schema definition (`Timing.repeat` is
+/// `Timing_Repeat`). Only rules decidable from the element itself are
+/// enforced; keys and wording follow the FHIR 6.0.0-ballot4 definitions.
+fn collect_invariant_issues(
+    schema_ref: Option<&str>,
+    instance: &Value,
+    path: &str,
+    issues: &mut Vec<OperationIssue>,
+) {
+    let Some(definition) = schema_ref.and_then(|value| value.strip_prefix("#/definitions/")) else {
+        return;
+    };
+    let Some(object) = instance.as_object() else {
+        return;
+    };
+    // FHIRPath `exists()` is also true for a primitive that only has an
+    // extension (`_field`).
+    let exists = |key: &str| object.contains_key(key) || object.contains_key(&format!("_{key}"));
+    let string = |key: &str| object.get(key).and_then(Value::as_str);
+    let ucum_or_absent = string("system").is_none_or(|system| system == UCUM);
+    let quantity_code_rule = (
+        !exists("code") || exists("system"),
+        "qty-3",
+        "If a code for the unit is present, the system SHALL also be present",
+    );
+
+    let rules: Vec<(bool, &str, &str)> = match definition {
+        "Attachment" => vec![(
+            !exists("data") || exists("contentType"),
+            "att-1",
+            "If the Attachment has data, it SHALL have a contentType",
+        )],
+        "ContactPoint" => vec![(
+            !exists("value") || exists("system"),
+            "cpt-2",
+            "A system is required if a value is provided",
+        )],
+        "Quantity" => vec![quantity_code_rule],
+        "Age" => vec![
+            quantity_code_rule,
+            (
+                (exists("code") || !exists("value"))
+                    && ucum_or_absent
+                    && decimal(object.get("value")).is_none_or(|value| value.value > 0.0),
+                "age-1",
+                "There SHALL be a code if there is a value and it SHALL be an expression of time. If system is present, it SHALL be UCUM. If value is present, it SHALL be positive",
             ),
-        ))
-    } else {
-        None
+        ],
+        "Count" => vec![
+            quantity_code_rule,
+            (
+                (exists("code") || !exists("value"))
+                    && ucum_or_absent
+                    && string("code").is_none_or(|code| code == "1")
+                    && decimal(object.get("value"))
+                        .is_none_or(|value| !value.text.contains('.') && value.value >= 0.0),
+                "cnt-3",
+                "There SHALL be a code with a value of \"1\" if there is a value. If system is present, it SHALL be UCUM. If present, the value SHALL be a whole number",
+            ),
+        ],
+        "Distance" => vec![
+            quantity_code_rule,
+            (
+                (exists("code") || !exists("value")) && ucum_or_absent,
+                "dis-1",
+                "There SHALL be a code if there is a value and it SHALL be an expression of length. If system is present, it SHALL be UCUM",
+            ),
+        ],
+        "Duration" => vec![
+            quantity_code_rule,
+            (
+                !exists("code") || (string("system") == Some(UCUM) && exists("value")),
+                "drt-1",
+                "There SHALL be a code if there is a value and it SHALL be an expression of time. If system is present, it SHALL be UCUM",
+            ),
+        ],
+        "Period" => vec![(
+            period_is_ordered(object),
+            "per-1",
+            "If present, start SHALL have a lower or equal value than end",
+        )],
+        "Range" => vec![(
+            quantities_ordered(object.get("low"), object.get("high")),
+            "rng-2",
+            "If present, low SHALL have a lower value than high",
+        )],
+        "Ratio" => vec![(
+            (exists("numerator") && exists("denominator"))
+                || (!exists("numerator") && !exists("denominator") && exists("extension")),
+            "rat-1",
+            "Numerator and denominator SHALL both be present, or both are absent. If both are absent, there SHALL be some extension present",
+        )],
+        "RatioRange" => vec![
+            (
+                ((exists("lowNumerator") || exists("highNumerator")) && exists("denominator"))
+                    || (!exists("lowNumerator")
+                        && !exists("highNumerator")
+                        && !exists("denominator")
+                        && exists("extension")),
+                "ratrng-1",
+                "One of lowNumerator or highNumerator and denominator SHALL be present, or all are absent. If all are absent, there SHALL be some extension present",
+            ),
+            (
+                quantities_ordered(object.get("lowNumerator"), object.get("highNumerator")),
+                "ratrng-2",
+                "If present, lowNumerator SHALL have a lower value than highNumerator",
+            ),
+        ],
+        "SampledData" => vec![(
+            exists("interval") != exists("offsets"),
+            "sdd-1",
+            "A SampledData SHALL have either an interval and offsets but not both",
+        )],
+        "Reference" => vec![(
+            exists("reference") || exists("identifier") || exists("display") || exists("extension"),
+            "ref-2",
+            "At least one of reference, identifier and display SHALL be present (unless an extension is provided)",
+        )],
+        "Timing_Repeat" => {
+            let when: Vec<&str> = object
+                .get("when")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let frequency_above_one = object
+                .get("frequency")
+                .and_then(Value::as_f64)
+                .is_some_and(|frequency| frequency > 1.0);
+            let non_negative =
+                |key: &str| decimal(object.get(key)).is_none_or(|value| value.value >= 0.0);
+            vec![
+                (
+                    !exists("duration") || exists("durationUnit"),
+                    "tim-1",
+                    "if there's a duration, there needs to be duration units",
+                ),
+                (
+                    !exists("period") || exists("periodUnit"),
+                    "tim-2",
+                    "if there's a period, there needs to be period units",
+                ),
+                (
+                    non_negative("duration"),
+                    "tim-4",
+                    "duration SHALL be a non-negative value",
+                ),
+                (
+                    non_negative("period"),
+                    "tim-5",
+                    "period SHALL be a non-negative value",
+                ),
+                (
+                    !exists("periodMax") || exists("period"),
+                    "tim-6",
+                    "If there's a periodMax, there must be a period",
+                ),
+                (
+                    !exists("durationMax") || exists("duration"),
+                    "tim-7",
+                    "If there's a durationMax, there must be a duration",
+                ),
+                (
+                    !exists("countMax") || exists("count"),
+                    "tim-8",
+                    "If there's a countMax, there must be a count",
+                ),
+                (
+                    !exists("offset")
+                        || (exists("when")
+                            && when
+                                .iter()
+                                .all(|code| !matches!(*code, "C" | "CM" | "CD" | "CV"))),
+                    "tim-9",
+                    "If there's an offset, there must be a when (and not C, CM, CD, CV)",
+                ),
+                (
+                    !exists("timeOfDay") || !exists("when"),
+                    "tim-10",
+                    "If there's a timeOfDay, there cannot be a when, or vice versa",
+                ),
+                (
+                    !exists("startOffset") || frequency_above_one,
+                    "tim-11",
+                    "Only use startOffset when frequency is present and > 1",
+                ),
+                (
+                    !exists("endOffset") || frequency_above_one,
+                    "tim-12",
+                    "Only use endOffset when frequency is present and > 1",
+                ),
+            ]
+        }
+        "Dosage" => vec![(
+            !exists("asNeededFor")
+                || !exists("asNeeded")
+                || object.get("asNeeded").and_then(Value::as_bool) == Some(true),
+            "dos-1",
+            "AsNeededFor can only be set if AsNeeded is empty or true",
+        )],
+        "DosageDetails" => vec![(
+            !exists("simple") || !exists("step"),
+            "dosdet-1",
+            "Can only have a simple dose, or one or more steps in a sequence",
+        )],
+        "Availability_AvailableTime" => vec![(
+            object.get("allDay").and_then(Value::as_bool) != Some(true)
+                || (!exists("availableStartTime") && !exists("availableEndTime")),
+            "av-1",
+            "Cannot include start/end times when selecting all day availability",
+        )],
+        "Expression" => vec![(
+            exists("expression") || exists("reference"),
+            "exp-1",
+            "An expression or a reference must be provided",
+        )],
+        "RelativeTime" => vec![
+            (
+                !exists("contextReference") || !exists("contextDefinition"),
+                "rlt-1",
+                "A RelativeTime can have either a contextReference or contextDefinition but not both",
+            ),
+            (
+                !exists("contextPath") || exists("contextReference") || exists("contextDefinition"),
+                "rlt-2",
+                "If RelativeTime has a contextPath, it SHALL have either a contextReference or a contextDefinition",
+            ),
+        ],
+        "TriggerDefinition" => vec![(
+            !exists("data") || !exists("timing"),
+            "trd-1",
+            "Either timing, or a data requirement, but not both",
+        )],
+        "DataRequirement_CodeFilter" => vec![(
+            exists("path") != exists("searchParam"),
+            "drq-1",
+            "Either a path or a searchParam must be provided, but not both",
+        )],
+        "DataRequirement_DateFilter" => vec![(
+            exists("path") != exists("searchParam"),
+            "drq-2",
+            "Either a path or a searchParam must be provided, but not both",
+        )],
+        _ => Vec::new(),
+    };
+    for (holds, key, rule) in rules {
+        if !holds {
+            issues.push(OperationIssue::error(
+                "invariant",
+                format!(
+                    "{} at instance path '{}' violates {key}: {rule}",
+                    definition.replace('_', "."),
+                    display_path(path)
+                ),
+            ));
+        }
     }
 }
 
-fn validate_contact_point_object(instance: &Value, path: &str) -> Option<OperationIssue> {
-    let object = instance.as_object()?;
-    if object.contains_key("value") && !object.contains_key("system") {
-        Some(OperationIssue::error(
-            "invalid",
-            format!(
-                "ContactPoint at instance path '{}' must include system when value is present",
-                display_path(path)
-            ),
-        ))
-    } else {
-        None
+/// A FHIR decimal with its literal text (precision matters for boundaries).
+struct Decimal {
+    value: f64,
+    text: String,
+}
+
+fn decimal(value: Option<&Value>) -> Option<Decimal> {
+    let number = value?.as_number()?;
+    Some(Decimal {
+        value: number.as_f64()?,
+        text: number.to_string(),
+    })
+}
+
+impl Decimal {
+    /// Half a unit in the last written digit: `5.0` stands for [4.95, 5.05].
+    /// Exponent notation is treated as exact.
+    fn half_precision(&self) -> f64 {
+        if self.text.contains(['e', 'E']) {
+            return 0.0;
+        }
+        let digits = self
+            .text
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        0.5 * 10f64.powi(-(digits as i32))
     }
 }
 
-fn validate_quantity_object(instance: &Value, path: &str) -> Option<OperationIssue> {
-    let object = instance.as_object()?;
-    if object.contains_key("code") && !object.contains_key("system") {
-        Some(OperationIssue::error(
-            "invalid",
-            format!(
-                "Quantity at instance path '{}' must include system when code is present",
-                display_path(path)
-            ),
-        ))
-    } else {
-        None
+/// `low.lowBoundary() <= high.highBoundary()` for two Quantities, true when
+/// either value is missing or the units are not comparable.
+fn quantities_ordered(low: Option<&Value>, high: Option<&Value>) -> bool {
+    let (Some(low), Some(high)) = (
+        low.and_then(Value::as_object),
+        high.and_then(Value::as_object),
+    ) else {
+        return true;
+    };
+    if quantity_unit(low) != quantity_unit(high) {
+        return true;
+    }
+    let (Some(low), Some(high)) = (decimal(low.get("value")), decimal(high.get("value"))) else {
+        return true;
+    };
+    low.value - low.half_precision() <= high.value + high.half_precision()
+}
+
+/// What makes two Quantities comparable: the coded unit, or the free-text
+/// unit when there is no code.
+fn quantity_unit(
+    quantity: &serde_json::Map<String, Value>,
+) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let field = |key: &str| quantity.get(key).and_then(Value::as_str);
+    match field("code") {
+        Some(code) => (field("system"), Some(code), None),
+        None => (None, None, field("unit")),
     }
 }
 
-fn validate_period_object(instance: &Value, path: &str) -> Option<OperationIssue> {
-    let object = instance.as_object()?;
-    let start = object.get("start").and_then(Value::as_str)?;
-    let end = object.get("end").and_then(Value::as_str)?;
-
-    let start_low = period_low_boundary(start)?;
-    let end_high = period_high_boundary(end)?;
-
-    if start_low <= end_high {
-        None
-    } else {
-        Some(OperationIssue::error(
-            "invalid",
-            format!(
-                "Period at instance path '{}' must have start less than or equal to end",
-                display_path(path)
-            ),
-        ))
+fn period_is_ordered(object: &serde_json::Map<String, Value>) -> bool {
+    let (Some(start), Some(end)) = (
+        object.get("start").and_then(Value::as_str),
+        object.get("end").and_then(Value::as_str),
+    ) else {
+        return true;
+    };
+    match (period_low_boundary(start), period_high_boundary(end)) {
+        (Some(start_low), Some(end_high)) => start_low <= end_high,
+        _ => true,
     }
 }
 
@@ -675,6 +907,96 @@ mod tests {
     use serde_json::json;
 
     use super::FhirSchemaValidator;
+
+    /// Diagnostics of a validation failure, or an empty string when valid.
+    fn diagnostics(resource: serde_json::Value) -> String {
+        let validator = FhirSchemaValidator::new().expect("validator should load");
+        let resource_type = resource["resourceType"].as_str().unwrap().to_owned();
+        match validator.validate_resource(&resource_type, &resource) {
+            Ok(()) => String::new(),
+            Err(crate::error::AppError::Validation(issues)) => issues
+                .iter()
+                .map(|issue| serde_json::to_value(issue).unwrap()["diagnostics"].to_string())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn observation(value: serde_json::Value) -> serde_json::Value {
+        let mut resource =
+            json!({"resourceType":"Observation","status":"final","code":{"text":"x"}});
+        resource
+            .as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        resource
+    }
+
+    #[test]
+    fn datatype_invariants_are_enforced() {
+        let cases = [
+            (
+                "rng-2",
+                observation(json!({"valueRange":{"low":{"value":10},"high":{"value":5}}})),
+            ),
+            (
+                "rat-1",
+                observation(json!({"valueRatio":{"numerator":{"value":1}}})),
+            ),
+            ("ref-2", observation(json!({"subject":{}}))),
+            (
+                "sdd-1",
+                observation(json!({"valueSampledData":{
+                "origin":{"value":0},"dimensions":1,"intervalUnit":"ms",
+                "interval":10,"offsets":"0 10","data":"1 2"}})),
+            ),
+            (
+                "qty-3",
+                observation(json!({"valueQuantity":{"value":1,"code":"mg"}})),
+            ),
+            (
+                "age-1",
+                json!({"resourceType":"Condition","subject":{"reference":"Patient/p"},
+                "onsetAge":{"value":-1,"system":"http://unitsofmeasure.org","code":"a"}}),
+            ),
+            (
+                "tim-1",
+                json!({"resourceType":"ServiceRequest","status":"active","intent":"order",
+                    "subject":{"reference":"Patient/p"},
+                    "occurrenceTiming":{"repeat":{"duration":5}}}),
+            ),
+            (
+                "tim-10",
+                json!({"resourceType":"ServiceRequest","status":"active","intent":"order",
+                    "subject":{"reference":"Patient/p"},
+                    "occurrenceTiming":{"repeat":{"when":["MORN"],"timeOfDay":["08:00:00"]}}}),
+            ),
+        ];
+        for (key, resource) in cases {
+            let found = diagnostics(resource);
+            assert!(
+                found.contains(&format!("violates {key}:")),
+                "{key} not reported: {found}"
+            );
+        }
+    }
+
+    #[test]
+    fn datatype_invariants_accept_valid_and_imprecise_values() {
+        for resource in [
+            // Equal to the precision written: 5.0 covers [4.95, 5.05].
+            observation(json!({"valueRange":{"low":{"value":5.0},"high":{"value":4.96}}})),
+            // Different units are not comparable, so not ordered.
+            observation(json!({"valueRange":{
+                "low":{"value":10,"system":"http://unitsofmeasure.org","code":"g"},
+                "high":{"value":5,"system":"http://unitsofmeasure.org","code":"kg"}}})),
+            observation(json!({"valueRatio":{"numerator":{"value":1},"denominator":{"value":2}}})),
+            observation(json!({"subject":{"display":"someone"}})),
+        ] {
+            assert_eq!(diagnostics(resource), "");
+        }
+    }
 
     #[test]
     fn rejects_unknown_resource_type() {

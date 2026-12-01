@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A reference index (`fhir_resource_references`) with one row per search parameter, element and target, maintained transactionally on every write.
 - Failed authentication is now visible: `nissefhir_auth_failures_total` by bounded reason and route, and a rate-limited structured log with correlation ID, reason, route and client IP (never the token or claimed identity). `TRUSTED_PROXY_HOPS` declares how many reverse proxies may be trusted in `X-Forwarded-For`; by default the header is ignored.
 - Bulk Data `$export` at system, Patient and Group level (`_type`, `_since`, NDJSON). Stateless: the status URL carries a signed export description, the manifest is immediate, and files stream the version history as of `transactionTime`.
+- Error-severity invariants of the common complex datatypes are enforced: the Quantity family (`qty-3`, `age-1`, `cnt-3`, `dis-1`, `drt-1`), `rng-2`, `rat-1`, `ratrng-1`/`-2`, `sdd-1`, `ref-2`, Timing `tim-1`–`tim-12`, `dos-1`, `dosdet-1`, `av-1`, `exp-1`, `rlt-1`/`-2`, `trd-1` and `drq-1`/`-2`, alongside the existing `att-1`, `cpt-2` and `per-1`. Violations report issue code `invariant` (previously `invalid` for the existing ones) and name the invariant key. None of the official ballot4 examples violates them.
 - `_total=none` skips counting all matches and omits `Bundle.total`; `estimate` and `accurate` return the exact count.
 - Helm chart: `config.trustedProxyHops` sets `TRUSTED_PROXY_HOPS` (render-validated, 0–16).
 - `_include` and `_revinclude`, with `:iterate`, on every reference search parameter, bounded per page and authorized against the token's resource types.
@@ -48,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Decimals keep their written precision. Numbers were parsed as 64-bit floats, so `1.50` was stored and returned as `1.5`, values with more than about 16 significant digits were rounded, and `1.0E+2` became `100.0`; FHIR treats decimal precision as significant.
 - Read-only JWTs can now submit batch and transaction Bundles containing `GET` entries. Each Bundle entry is authorized by its interaction instead of requiring write access for the Bundle envelope.
 - AuditEvent `date` search now honours the strict/inclusive boundary of `gt`, `ge`, `lt`, and `le` prefixes. Previously `gt` was treated as `ge` and `le` as `lt`, so an event recorded exactly at the supplied timestamp was wrongly included for `gt` and excluded for `le`. Date parsing now shares the generic FHIR date-search implementation (precision-aware intervals, timezone offsets, fractional seconds); repeated lower/upper bounds are intersected rather than overwritten, and contradictory or unsupported ranges fail closed with a `400` response.
 - Sort cursors now keep full timestamp precision, so paging by `_lastUpdated` no longer skips or repeats rows.
