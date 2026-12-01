@@ -88,6 +88,13 @@ config:
   # Serve Swagger/OpenAPI docs
   serveDocs: "false"
 
+  # Number of reverse proxies in front of the server that append the client
+  # address to X-Forwarded-For (maps to TRUSTED_PROXY_HOPS). Unset or 0 means
+  # the header is ignored and the TCP peer address is logged, because any
+  # client can forge it. Set 1 behind this chart's ingress when the Service is
+  # only reachable through it. Used for authentication-failure logs.
+  # trustedProxyHops: 1
+
   # Graceful-shutdown drain window in seconds (maps to SHUTDOWN_TIMEOUT_SECS).
   # The server stops accepting connections on SIGTERM and waits up to this
   # bound for in-flight requests before forcing exit.

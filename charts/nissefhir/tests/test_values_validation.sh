@@ -158,6 +158,19 @@ EXTERNAL_DB="$(render external-db \
 assert_contains "external db: DATABASE_URL set" \
     "$EXTERNAL_DB" 'value: "postgres://user:password@host:5432/fhir"'
 
+PROXY_DEFAULT="$(render proxy-default)"
+assert_not_contains "trusted proxies: unset by default" \
+    "$PROXY_DEFAULT" 'TRUSTED_PROXY_HOPS'
+PROXY_ONE="$(render proxy-one --set config.trustedProxyHops=1)"
+assert_contains "trusted proxies: one hop rendered" \
+    "$PROXY_ONE" 'value: "1"'
+assert_contains "trusted proxies: env var rendered" \
+    "$PROXY_ONE" 'name: TRUSTED_PROXY_HOPS'
+expect_render_fail "trusted proxies: more than 16 rejected" \
+    --set config.trustedProxyHops=17
+expect_render_fail "trusted proxies: negative rejected" \
+    --set config.trustedProxyHops=-1
+
 if [[ "$FAILURES" -gt 0 ]]; then
     printf '\n%d render test(s) failed\n' "$FAILURES" >&2
     exit 1

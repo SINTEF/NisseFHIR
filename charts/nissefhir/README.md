@@ -202,6 +202,7 @@ podDisruptionBudget:
 ## Notes
 
 - `config.jwksUrl` maps to the server's `JWT_JWKS_URI` environment variable.
+- `config.trustedProxyHops` maps to `TRUSTED_PROXY_HOPS`: how many reverse proxies append the client address to `X-Forwarded-For`. Leave it unset to ignore the header (any client can forge it) and log the TCP peer address; set `1` behind this chart's ingress when the Service is only reachable through it. It only affects authentication-failure logs.
 - `config.shutdownTimeoutSecs` maps to `SHUTDOWN_TIMEOUT_SECS` and bounds the graceful-shutdown drain window (default `10` seconds).
 - `config.dbPoolMinConnections`, `config.dbPoolMaxConnections`, `config.dbPoolIdleTimeoutSecs`, and `config.dbPoolMaxLifetimeSecs` map to the `DB_POOL_*` environment variables and tune the PostgreSQL connection pool. Leave them unset to use the server defaults.
 - `config.jwtSecret.delivery=file` only changes how the Secret reaches the container; the source Secret configuration stays the same.

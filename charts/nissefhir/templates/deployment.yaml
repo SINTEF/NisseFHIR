@@ -110,6 +110,10 @@ spec:
             - name: SERVE_DOCS
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.config.trustedProxyHops }}
+            - name: TRUSTED_PROXY_HOPS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.config.shutdownTimeoutSecs }}
             - name: SHUTDOWN_TIMEOUT_SECS
               value: {{ . | quote }}
