@@ -57,6 +57,11 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
             "type": "token",
             "documentation": "Matches a resource by its logical id."
         }),
+        json!({
+            "name": "_total",
+            "type": "token",
+            "documentation": "none skips counting all matches and omits Bundle.total; estimate and accurate (the default) return the exact count."
+        }),
     ];
 
     // Build concrete resource entries dynamically from the schema-derived

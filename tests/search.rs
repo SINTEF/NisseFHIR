@@ -965,3 +965,67 @@ async fn near_search_earthdistance_predicate_uses_gist_index() {
         "expected an indexed bounding-box condition: {plan}"
     );
 }
+
+#[tokio::test]
+async fn total_none_skips_the_count_and_is_kept_across_pages() {
+    let pool = setup_test_db().await;
+    let tenant = "search-total";
+    clean_tenant(&pool, tenant).await;
+    let token = tenant_token(tenant);
+    let app = build_test_app_auth_required(pool);
+    for _ in 0..3 {
+        let (status, _) = send_request(
+            app.clone(),
+            post_resource_with_token("Patient", &test_data::minimal_patient(), &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    let (status, first) = send_request(
+        app.clone(),
+        search_resource_with_token("Patient", Some("_count=2&_total=none"), &token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(
+        first.get("total").is_none(),
+        "no total was requested: {first}"
+    );
+    assert_eq!(entry_ids(&first).len(), 2);
+    let next = next_link_query(&first).expect("a second page");
+    assert!(next.contains("_total=none"), "{next}");
+    let query = next.trim_start_matches("/fhir/Patient?").to_owned();
+    let (status, second) = send_request(
+        app.clone(),
+        search_resource_with_token("Patient", Some(&query), &token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert!(second.get("total").is_none());
+    assert_eq!(entry_ids(&second).len(), 1);
+
+    for mode in ["accurate", "estimate"] {
+        let (_, bundle) = send_request(
+            app.clone(),
+            search_resource_with_token("Patient", Some(&format!("_total={mode}")), &token),
+        )
+        .await;
+        assert_eq!(bundle["total"], 3, "{mode}");
+    }
+    let (_, bundle) = send_request(
+        app.clone(),
+        search_resource_with_token("Patient", None, &token),
+    )
+    .await;
+    assert_eq!(bundle["total"], 3, "the default still counts");
+
+    for query in ["_total=sometimes", "_total=none&_total=accurate"] {
+        let (status, _) = send_request(
+            app.clone(),
+            search_resource_with_token("Patient", Some(query), &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+}

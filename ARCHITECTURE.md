@@ -200,6 +200,7 @@ What it does:
 
 - The CapabilityStatement advertises the create, read, history-instance, update, patch, delete and search-type interactions, plus the `$everything` operations.
 - Collection search uses cursor pagination ordered by resource id by default. Clients request the first page with `_count` and follow the returned `next` link using `_after_id`. Clients can request a different order with `_sort`; see [Sorted search (`_sort`)](#sorted-search-_sort) below.
+- `Bundle.total` costs a second query that counts every match. Clients that do not use it should send the standard `_total=none`: the count is skipped and `total` is omitted. `_total=estimate` and `_total=accurate`, like omitting the parameter, return the exact count. `_total` is kept in paging links.
 - HTTP response compression is enabled through `tower-http` content negotiation. Clients can request compressed FHIR responses with standard `Accept-Encoding` values such as `gzip`, `br`, or `deflate`.
 - Create and update requests validate both the FHIR envelope (`resourceType`, `id`) and the resource-specific JSON Schema definition.
 - Invalid JSON, schema failures, auth failures, and missing resources return FHIR-shaped `OperationOutcome` bodies.

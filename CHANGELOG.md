@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A reference index (`fhir_resource_references`) with one row per search parameter, element and target, maintained transactionally on every write.
 - Failed authentication is now visible: `nissefhir_auth_failures_total` by bounded reason and route, and a rate-limited structured log with correlation ID, reason, route and client IP (never the token or claimed identity). `TRUSTED_PROXY_HOPS` declares how many reverse proxies may be trusted in `X-Forwarded-For`; by default the header is ignored.
 - Bulk Data `$export` at system, Patient and Group level (`_type`, `_since`, NDJSON). Stateless: the status URL carries a signed export description, the manifest is immediate, and files stream the version history as of `transactionTime`.
+- `_total=none` skips counting all matches and omits `Bundle.total`; `estimate` and `accurate` return the exact count.
+- Helm chart: `config.trustedProxyHops` sets `TRUSTED_PROXY_HOPS` (render-validated, 0–16).
 - `_include` and `_revinclude`, with `:iterate`, on every reference search parameter, bounded per page and authorized against the token's resource types.
 - `_sort` on `_id`, `_lastUpdated` and a curated list of scalar search parameters, with opaque cursors bound to the sort and filters.
 - `_id` search, `:contains` and `:exact` string modifiers, and broader identifier and token search.
