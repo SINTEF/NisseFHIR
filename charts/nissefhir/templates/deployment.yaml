@@ -102,6 +102,14 @@ spec:
             - name: JWT_JWKS_URI
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.config.jwtAudience }}
+            - name: JWT_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.jwtIssuer }}
+            - name: JWT_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.config.fhirBaseUrl }}
             - name: FHIR_BASE_URL
               value: {{ . | quote }}

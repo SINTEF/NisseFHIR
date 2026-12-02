@@ -29,6 +29,7 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
     let generic_interactions = json!([
         {"code": "create"},
         {"code": "read"},
+        {"code": "vread"},
         {"code": "history-instance"},
         {"code": "update"},
         {"code": "patch"},
@@ -56,6 +57,11 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
             "name": "_id",
             "type": "token",
             "documentation": "Matches a resource by its logical id."
+        }),
+        json!({
+            "name": "_lastUpdated",
+            "type": "date",
+            "documentation": "Matches the server-assigned meta.lastUpdated, with the usual date prefixes."
         }),
         json!({
             "name": "_total",

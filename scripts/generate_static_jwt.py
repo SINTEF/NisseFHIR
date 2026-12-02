@@ -56,9 +56,16 @@ def main() -> int:
         choices=["HS256", "HS384", "HS512"],
         help="HMAC algorithm configured on the server",
     )
-    identity = parser.add_mutually_exclusive_group(required=True)
-    identity.add_argument("--tenant", help="tenant claim value")
-    identity.add_argument("--sub", help="sub claim value")
+    parser.add_argument(
+        "--sub",
+        default="dev-user",
+        help="sub claim (the authenticated subject, always required by the "
+        "server), defaults to 'dev-user'",
+    )
+    parser.add_argument(
+        "--tenant",
+        help="optional tenant claim; without it the server uses sub as the tenant",
+    )
     parser.add_argument(
         "--scope",
         default="read write",
@@ -107,10 +114,12 @@ def main() -> int:
         "scope": args.scope,
         "exp": int(time.time()) + args.expires_in,
     }
+    if not args.sub:
+        print("error: --sub must not be empty", file=sys.stderr)
+        return 2
+    claims["sub"] = args.sub
     if args.tenant:
         claims["tenant"] = args.tenant
-    if args.sub:
-        claims["sub"] = args.sub
     if args.resource_types:
         claims["resource_types"] = args.resource_types
     if args.issuer:

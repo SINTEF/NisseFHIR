@@ -75,7 +75,7 @@ async fn deleted_resource_no_longer_readable() {
         get_resource_with_token("Patient", created["id"].as_str().unwrap(), &token),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::GONE);
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- `JWT_AUDIENCE` is required when tokens are verified with a public key (`JWT_MODE=jwks`, or `static` with RSA/ECDSA); the server refuses to start without it. Without an audience check, any token the identity provider issued for another service, with a `read` scope, was accepted.
 - Schema validation no longer allows memory exhaustion. The validator compiled and cached a full copy of the FHIR schema for every resource type (about 37 MB each), so any token with `write` scope could push the server past 5 GB by posting one resource of each type. A single validator, compiled once and shared by all types, now uses about 58 MB in total.
 - Authorization is fail-closed when a JWT has no `scope` claim. Previously a valid token lacking `scope` was implicitly granted `read write`, giving full data access by default. Missing, empty, or unrecognized scopes now grant no read or write permission.
 - Bundle entries are authorized individually by their interaction; previously Bundles did not check per-entry permissions.
@@ -24,6 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Error-severity invariants of the common complex datatypes are enforced: the Quantity family (`qty-3`, `age-1`, `cnt-3`, `dis-1`, `drt-1`), `rng-2`, `rat-1`, `ratrng-1`/`-2`, `sdd-1`, `ref-2`, Timing `tim-1`–`tim-12`, `dos-1`, `dosdet-1`, `av-1`, `exp-1`, `rlt-1`/`-2`, `trd-1` and `drq-1`/`-2`, alongside the existing `att-1`, `cpt-2` and `per-1`. Violations report issue code `invariant` (previously `invalid` for the existing ones) and name the invariant key. None of the official ballot4 examples violates them.
 - `_total=none` skips counting all matches and omits `Bundle.total`; `estimate` and `accurate` return the exact count.
 - Helm chart: `config.trustedProxyHops` sets `TRUSTED_PROXY_HOPS` (render-validated, 0–16).
+- `vread` (`GET [type]/[id]/_history/[vid]`), advertised in the CapabilityStatement.
+- `meta.versionId` and `meta.lastUpdated` are stamped by the server on every write.
+- `_lastUpdated` search on every resource type, and the `_format` (JSON only) and `_pretty` parameters.
+- Token search with a system and no code (`code=http://loinc.org|`, `identifier=urn:example|`).
+- Helm chart: `config.jwtAudience` and `config.jwtIssuer`; `jwtAudience` is required with `jwtMode=jwks`.
 - `_include` and `_revinclude`, with `:iterate`, on every reference search parameter, bounded per page and authorized against the token's resource types.
 - `_sort` on `_id`, `_lastUpdated` and a curated list of scalar search parameters, with opaque cursors bound to the sort and filters.
 - `_id` search, `:contains` and `:exact` string modifiers, and broader identifier and token search.
@@ -39,6 +45,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Reading a deleted resource answers `410 Gone` instead of `404`.
+- `Last-Modified` is an HTTP-date (`Wed, 02 Dec 2026 12:31:48 GMT`) instead of an RFC 3339 timestamp.
+- `scripts/generate_static_jwt.py` always sets `sub` (default `dev-user`); `--tenant` is optional and can be combined with it.
+- Server errors (`500`) are logged with the database SQLSTATE or internal message, never with stored or submitted values.
 - The CapabilityStatement advertises FHIR `6.0.0-ballot4`, the version of the bundled JSON schema (it previously claimed `6.0.0-ballot3`).
 - `POST` ignores client-supplied ids and always assigns a server id.
 - The E2E harness uses the immutable FHIR 6.0.0-ballot4 examples archive instead of the continuously changing `build.fhir.org` snapshot, whose checksum changes without notice.
@@ -49,6 +59,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- String searches on scalar elements of complex types (`family`, `address-city`, `address-country`, `address-postalcode`, …) failed with a `500` as soon as the tenant held a resource that did not match.
+- Concurrent `PATCH` requests without `If-Match` could silently lose updates: each read, patched and wrote back unconditionally, so all returned `200` but only some changes were kept.
+- Reference search by bare id (`subject=123`) and the `patient` parameter returned nothing; references stored as absolute URLs to this server were not found by `[type]/[id]`.
+- The `Location` returned by `PUT` (`[type]/[id]/_history/[vid]`) answered `404`, since `vread` was not implemented.
+- The README quick start produced a token without `sub`, which the server rejects.
 - Decimals keep their written precision. Numbers were parsed as 64-bit floats, so `1.50` was stored and returned as `1.5`, values with more than about 16 significant digits were rounded, and `1.0E+2` became `100.0`; FHIR treats decimal precision as significant.
 - Decimals beyond FHIR's limits (more than 18 integer or 17 fraction digits) or with an exponent beyond ±1000 are rejected with a 400. JSON Schema ignores the `decimal` pattern on numbers, so such values were accepted, and ones PostgreSQL cannot store (`1e999999`) failed with a server error.
 - Read-only JWTs can now submit batch and transaction Bundles containing `GET` entries. Each Bundle entry is authorized by its interaction instead of requiring write access for the Bundle envelope.

@@ -265,6 +265,9 @@ async fn update_creates_missing_resource_with_client_id() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["meta"]["versionId"], "1");
+    let mut stored = stored;
+    stored.as_object_mut().unwrap().remove("meta");
     assert_eq!(stored, patient);
 }
 
@@ -720,6 +723,7 @@ async fn metadata_returns_capability_statement() {
     let routed = [
         ("create", "POST", "/fhir/Patient"),
         ("read", "GET", "/fhir/Patient/route-contract"),
+        ("vread", "GET", "/fhir/Patient/route-contract/_history/1"),
         (
             "history-instance",
             "GET",
