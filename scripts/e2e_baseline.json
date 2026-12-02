@@ -1,8 +1,8 @@
 {
-  "scanned": 2500,
-  "accepted": 2401,
-  "invalid": 75,
-  "unsupported": 6,
+  "scanned": 2566,
+  "accepted": 2461,
+  "invalid": 65,
+  "unsupported": 21,
   "payload_too_large": 3,
   "server_managed": 14,
   "transport_limited": 1

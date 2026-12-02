@@ -35,7 +35,7 @@ curl -s http://localhost:8080/fhir/Patient \
 
 ## Features
 
-- FHIR R6 (6.0.0-ballot4) JSON API, validated against the official JSON Schema.
+- FHIR R6 (6.0.0-ballot5) JSON API, validated against the official JSON Schema.
 - Create, read, update, patch, delete and instance history, with `If-Match` and conditional create.
 - Search on the R6 search parameters with cursor paging, `_sort`, `_include` and `_revinclude`.
 - Batch and transaction Bundles.

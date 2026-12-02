@@ -1,19 +1,13 @@
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
-use fluent_uri::{Uri, UriRef};
+use fluent_uri::UriRef;
 use jsonschema::{Draft, Validator};
 use serde_json::Value;
 
 use crate::error::{AppError, OperationIssue};
 
 const FHIR_SCHEMA_JSON: &str = include_str!("../fhir.schema.json");
-const DATE_PATTERN: &str = "^([0-9]([0-9]([0-9][1-9]|[1-9]0)|[1-9]00)|[1-9]000)(-(0[1-9]|1[0-2])(-(0[1-9]|[1-2][0-9]|3[0-1]))?)?$";
-const DATETIME_PATTERN: &str = "^([0-9]([0-9]([0-9][1-9]|[1-9]0)|[1-9]00)|[1-9]000)(-(0[1-9]|1[0-2])(-(0[1-9]|[1-2][0-9]|3[0-1])(T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,9})?(Z|(\\+|-)((0[0-9]|1[0-3]):[0-5][0-9]|14:00)?)?)?)?)?$";
-const INSTANT_PATTERN: &str = "^([0-9]([0-9]([0-9][1-9]|[1-9]0)|[1-9]00)|[1-9]000)-(0[1-9]|1[0-2])-(0[1-9]|[1-2][0-9]|3[0-1])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,9})?(Z|(\\+|-)((0[0-9]|1[0-3]):[0-5][0-9]|14:00))$";
-const INTEGER_PATTERN: &str = "^[0]|[-+]?[1-9][0-9]*$";
-const POSITIVE_INT_PATTERN: &str = "^[1-9][0-9]*$";
-const UNSIGNED_INT_PATTERN: &str = "^[0]|([1-9][0-9]*)$";
 
 #[derive(Clone, Copy)]
 enum PrimitiveConstraint {
@@ -30,8 +24,45 @@ enum PrimitiveConstraint {
     UnsignedInt,
 }
 
+/// Regex patterns of the primitive datatypes, read from the bundled schema.
+/// The schema often inlines a primitive (an extension `valueDateTime`, say)
+/// as a bare `{type, pattern}` instead of a `$ref`, so the pattern is the
+/// only way to recognise it. Reading them from the schema keeps the checks
+/// in step with the FHIR release instead of a hand-copied ballot.
+struct PrimitivePatterns {
+    date: String,
+    date_time: String,
+    instant: String,
+    integer: String,
+    positive_int: String,
+    unsigned_int: String,
+}
+
+impl PrimitivePatterns {
+    fn from_schema(root_schema: &Value) -> Result<Self, AppError> {
+        let pattern = |name: &str| {
+            root_schema
+                .pointer(&format!("/definitions/{name}/pattern"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    AppError::Internal(format!("bundled FHIR schema has no pattern for '{name}'"))
+                })
+        };
+        Ok(Self {
+            date: pattern("date")?,
+            date_time: pattern("dateTime")?,
+            instant: pattern("instant")?,
+            integer: pattern("integer")?,
+            positive_int: pattern("positiveInt")?,
+            unsigned_int: pattern("unsignedInt")?,
+        })
+    }
+}
+
 pub struct FhirSchemaValidator {
     root_schema: Value,
+    patterns: PrimitivePatterns,
     /// One validator compiled from the whole bundled schema and shared by
     /// every resource type. Every FHIR resource can reach every other one
     /// through `contained`, so compiling a validator per resource type
@@ -46,8 +77,10 @@ impl FhirSchemaValidator {
             AppError::Internal(format!("failed to parse bundled FHIR schema: {error}"))
         })?;
 
+        let patterns = PrimitivePatterns::from_schema(&root_schema)?;
         Ok(Self {
             root_schema,
+            patterns,
             validator: OnceLock::new(),
         })
     }
@@ -163,8 +196,9 @@ impl FhirSchemaValidator {
             .and_then(|ref_path| self.resolve_ref(ref_path))
             .unwrap_or(schema);
 
-        if let Some(issue) = primitive_constraint(schema_ref, resolved, property_name)
-            .and_then(|constraint| validate_primitive_constraint(constraint, instance, path))
+        if let Some(issue) =
+            primitive_constraint(&self.patterns, schema_ref, resolved, property_name)
+                .and_then(|constraint| validate_primitive_constraint(constraint, instance, path))
         {
             issues.push(issue);
         }
@@ -206,6 +240,7 @@ impl FhirSchemaValidator {
 }
 
 fn primitive_constraint(
+    patterns: &PrimitivePatterns,
     schema_ref: Option<&str>,
     schema: &Value,
     property_name: Option<&str>,
@@ -232,13 +267,28 @@ fn primitive_constraint(
         schema.get("pattern").and_then(Value::as_str),
         property_name,
     ) {
-        (Some("string"), Some(DATE_PATTERN), _) => Some(PrimitiveConstraint::Date),
-        (Some("string"), Some(DATETIME_PATTERN), _) => Some(PrimitiveConstraint::DateTime),
-        (Some("string"), Some(INSTANT_PATTERN), _) => Some(PrimitiveConstraint::Instant),
-        (Some("number"), Some(INTEGER_PATTERN), _) => Some(PrimitiveConstraint::Integer),
-        (Some("string"), Some(INTEGER_PATTERN), _) => Some(PrimitiveConstraint::Integer64),
-        (Some("number"), Some(POSITIVE_INT_PATTERN), _) => Some(PrimitiveConstraint::PositiveInt),
-        (Some("number"), Some(UNSIGNED_INT_PATTERN), _) => Some(PrimitiveConstraint::UnsignedInt),
+        (Some("string"), Some(pattern), _) if pattern == patterns.date => {
+            Some(PrimitiveConstraint::Date)
+        }
+        (Some("string"), Some(pattern), _) if pattern == patterns.date_time => {
+            Some(PrimitiveConstraint::DateTime)
+        }
+        (Some("string"), Some(pattern), _) if pattern == patterns.instant => {
+            Some(PrimitiveConstraint::Instant)
+        }
+        (Some("number"), Some(pattern), _) if pattern == patterns.integer => {
+            Some(PrimitiveConstraint::Integer)
+        }
+        // integer64 is a string carrying the integer pattern.
+        (Some("string"), Some(pattern), _) if pattern == patterns.integer => {
+            Some(PrimitiveConstraint::Integer64)
+        }
+        (Some("number"), Some(pattern), _) if pattern == patterns.positive_int => {
+            Some(PrimitiveConstraint::PositiveInt)
+        }
+        (Some("number"), Some(pattern), _) if pattern == patterns.unsigned_int => {
+            Some(PrimitiveConstraint::UnsignedInt)
+        }
         (Some("string"), Some("^\\S*$"), Some("valueCanonical")) => {
             Some(PrimitiveConstraint::Canonical)
         }
@@ -416,33 +466,50 @@ fn validate_positive_int_value(instance: &Value, path: &str) -> Option<Operation
 }
 
 fn validate_uri_value(instance: &Value, path: &str) -> Option<OperationIssue> {
+    validate_uri_reference(instance, path, "uri")
+}
+
+/// FHIR `url` values may be relative: a relative `Attachment.url` such as
+/// `Binary/123` resolves like a resource reference, and the official
+/// examples rely on it. Only malformed references are rejected.
+fn validate_url_value(instance: &Value, path: &str) -> Option<OperationIssue> {
+    validate_uri_reference(instance, path, "url")
+}
+
+fn validate_uri_reference(instance: &Value, path: &str, type_name: &str) -> Option<OperationIssue> {
     let value = instance.as_str()?;
-    if UriRef::parse(value).is_ok() {
+    if is_lenient_uri_reference(value) {
         None
     } else {
         Some(OperationIssue::error(
             "invalid",
             format!(
-                "FHIR uri at instance path '{}' must be a valid URI reference",
+                "FHIR {type_name} at instance path '{}' must be a valid URI reference",
                 display_path(path)
             ),
         ))
     }
 }
 
-fn validate_url_value(instance: &Value, path: &str) -> Option<OperationIssue> {
-    let value = instance.as_str()?;
-    if Uri::parse(value).is_ok() {
-        None
-    } else {
-        Some(OperationIssue::error(
-            "invalid",
-            format!(
-                "FHIR url at instance path '{}' must be an absolute URL",
-                display_path(path)
-            ),
-        ))
+/// Parses a URI reference the way browsers and FHIR servers read one:
+/// characters RFC 3986 wants percent-encoded but clients routinely send raw
+/// (the `|` of a token search, braces, non-ASCII text) are encoded first.
+/// Structural errors such as an unclosed IPv6 host or a bad `%` escape are
+/// still rejected; whitespace is already excluded by the schema pattern.
+fn is_lenient_uri_reference(value: &str) -> bool {
+    const ALLOWED: &str = "-._~:/?#[]@!$&'()*+,;=%";
+    let mut encoded = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() || ALLOWED.contains(character) {
+            encoded.push(character);
+        } else {
+            let mut buffer = [0; 4];
+            for byte in character.encode_utf8(&mut buffer).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
     }
+    UriRef::parse(encoded.as_str()).is_ok()
 }
 
 fn validate_canonical_value(instance: &Value, path: &str) -> Option<OperationIssue> {
@@ -494,7 +561,7 @@ const UCUM: &str = "http://unitsofmeasure.org";
 /// Error-severity invariants of FHIR complex datatypes that the JSON Schema
 /// cannot express, keyed by schema definition (`Timing.repeat` is
 /// `Timing_Repeat`). Only rules decidable from the element itself are
-/// enforced; keys and wording follow the FHIR 6.0.0-ballot4 definitions.
+/// enforced; keys and wording follow the FHIR 6.0.0-ballot5 definitions.
 fn collect_invariant_issues(
     schema_ref: Option<&str>,
     instance: &Value,
@@ -1352,22 +1419,42 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_url_attachment_urls() {
+    fn accepts_relative_urls_and_unencoded_pipes() {
         let validator = FhirSchemaValidator::new().expect("validator should load");
-        let err = validator
+        validator
             .validate_resource(
                 "Patient",
                 &json!({
                     "resourceType": "Patient",
-                    "photo": [{
-                        "contentType": "image/png",
-                        "url": "Patient/example"
+                    "photo": [
+                        {"contentType": "image/png", "url": "Binary/f006"},
+                        {"contentType": "text/cql", "url": "library-content.cql"},
+                        {"contentType": "image/png", "url": "https://example.org/foto/blåbær.png"}
+                    ],
+                    "identifier": [{
+                        "system": "https://example.org/fhir/Observation?code=http://loinc.org|8867-4",
+                        "value": "12345"
                     }]
                 }),
             )
-            .expect_err("FHIR url fields must be absolute URLs");
+            .expect("relative urls and raw pipes are valid references");
+    }
 
-        assert!(err.to_string().contains("validation failed"));
+    #[test]
+    fn rejects_malformed_urls() {
+        let validator = FhirSchemaValidator::new().expect("validator should load");
+        for url in ["http://[::1/photo.png", "https://example.org/%zz"] {
+            let err = validator
+                .validate_resource(
+                    "Patient",
+                    &json!({
+                        "resourceType": "Patient",
+                        "photo": [{"contentType": "image/png", "url": url}]
+                    }),
+                )
+                .expect_err("malformed urls must fail");
+            assert!(err.to_string().contains("validation failed"), "{url}");
+        }
     }
 
     #[test]

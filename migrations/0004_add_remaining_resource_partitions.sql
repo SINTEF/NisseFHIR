@@ -33,7 +33,6 @@ CREATE TABLE fhir_res_bodystructure PARTITION OF fhir_resources FOR VALUES IN ('
 CREATE TABLE fhir_res_clinicalusedefinition PARTITION OF fhir_resources FOR VALUES IN ('ClinicalUseDefinition');
 CREATE TABLE fhir_res_compartmentdefinition PARTITION OF fhir_resources FOR VALUES IN ('CompartmentDefinition');
 CREATE TABLE fhir_res_conceptmap PARTITION OF fhir_resources FOR VALUES IN ('ConceptMap');
-CREATE TABLE fhir_res_contract PARTITION OF fhir_resources FOR VALUES IN ('Contract');
 CREATE TABLE fhir_res_coverageeligibilityrequest PARTITION OF fhir_resources FOR VALUES IN ('CoverageEligibilityRequest');
 CREATE TABLE fhir_res_coverageeligibilityresponse PARTITION OF fhir_resources FOR VALUES IN ('CoverageEligibilityResponse');
 CREATE TABLE fhir_res_detectedissue PARTITION OF fhir_resources FOR VALUES IN ('DetectedIssue');
@@ -42,8 +41,6 @@ CREATE TABLE fhir_res_deviceassociation PARTITION OF fhir_resources FOR VALUES I
 CREATE TABLE fhir_res_devicedefinition PARTITION OF fhir_resources FOR VALUES IN ('DeviceDefinition');
 CREATE TABLE fhir_res_devicemetric PARTITION OF fhir_resources FOR VALUES IN ('DeviceMetric');
 CREATE TABLE fhir_res_devicerequest PARTITION OF fhir_resources FOR VALUES IN ('DeviceRequest');
-CREATE TABLE fhir_res_enrollmentrequest PARTITION OF fhir_resources FOR VALUES IN ('EnrollmentRequest');
-CREATE TABLE fhir_res_enrollmentresponse PARTITION OF fhir_resources FOR VALUES IN ('EnrollmentResponse');
 CREATE TABLE fhir_res_eventdefinition PARTITION OF fhir_resources FOR VALUES IN ('EventDefinition');
 CREATE TABLE fhir_res_evidence PARTITION OF fhir_resources FOR VALUES IN ('Evidence');
 CREATE TABLE fhir_res_evidencevariable PARTITION OF fhir_resources FOR VALUES IN ('EvidenceVariable');
@@ -54,9 +51,6 @@ CREATE TABLE fhir_res_imagingselection PARTITION OF fhir_resources FOR VALUES IN
 CREATE TABLE fhir_res_imagingstudy PARTITION OF fhir_resources FOR VALUES IN ('ImagingStudy');
 CREATE TABLE fhir_res_implementationguide PARTITION OF fhir_resources FOR VALUES IN ('ImplementationGuide');
 CREATE TABLE fhir_res_ingredient PARTITION OF fhir_resources FOR VALUES IN ('Ingredient');
-CREATE TABLE fhir_res_insuranceplan PARTITION OF fhir_resources FOR VALUES IN ('InsurancePlan');
-CREATE TABLE fhir_res_insuranceproduct PARTITION OF fhir_resources FOR VALUES IN ('InsuranceProduct');
-CREATE TABLE fhir_res_invoice PARTITION OF fhir_resources FOR VALUES IN ('Invoice');
 CREATE TABLE fhir_res_library PARTITION OF fhir_resources FOR VALUES IN ('Library');
 CREATE TABLE fhir_res_manufactureditemdefinition PARTITION OF fhir_resources FOR VALUES IN ('ManufacturedItemDefinition');
 CREATE TABLE fhir_res_measure PARTITION OF fhir_resources FOR VALUES IN ('Measure');
@@ -88,7 +82,6 @@ CREATE TABLE fhir_res_researchsubject PARTITION OF fhir_resources FOR VALUES IN 
 CREATE TABLE fhir_res_riskassessment PARTITION OF fhir_resources FOR VALUES IN ('RiskAssessment');
 CREATE TABLE fhir_res_searchparameter PARTITION OF fhir_resources FOR VALUES IN ('SearchParameter');
 CREATE TABLE fhir_res_specimendefinition PARTITION OF fhir_resources FOR VALUES IN ('SpecimenDefinition');
-CREATE TABLE fhir_res_structuremap PARTITION OF fhir_resources FOR VALUES IN ('StructureMap');
 CREATE TABLE fhir_res_subscription PARTITION OF fhir_resources FOR VALUES IN ('Subscription');
 CREATE TABLE fhir_res_subscriptionstatus PARTITION OF fhir_resources FOR VALUES IN ('SubscriptionStatus');
 CREATE TABLE fhir_res_subscriptiontopic PARTITION OF fhir_resources FOR VALUES IN ('SubscriptionTopic');
@@ -106,14 +99,14 @@ WHERE resource_type IN (
     'Account', 'ActivityDefinition', 'ActorDefinition', 'AdministrableProductDefinition',
     'AdverseEvent', 'AppointmentResponse', 'ArtifactAssessment', 'AuditEvent',
     'Basic', 'BiologicallyDerivedProduct', 'BodyStructure', 'ClinicalUseDefinition',
-    'CompartmentDefinition', 'ConceptMap', 'Contract',
+    'CompartmentDefinition', 'ConceptMap',
     'CoverageEligibilityRequest', 'CoverageEligibilityResponse',
     'DetectedIssue', 'DeviceAlert', 'DeviceAssociation', 'DeviceDefinition',
-    'DeviceMetric', 'DeviceRequest', 'EnrollmentRequest', 'EnrollmentResponse',
+    'DeviceMetric', 'DeviceRequest',
     'EventDefinition', 'Evidence', 'EvidenceVariable', 'ExampleScenario',
     'FamilyMemberHistory', 'GuidanceResponse', 'ImagingSelection', 'ImagingStudy',
-    'ImplementationGuide', 'Ingredient', 'InsurancePlan', 'InsuranceProduct',
-    'Invoice', 'Library', 'ManufacturedItemDefinition', 'Measure', 'MeasureReport',
+    'ImplementationGuide', 'Ingredient',
+    'Library', 'ManufacturedItemDefinition', 'Measure', 'MeasureReport',
     'MedicationDispense', 'MedicationStatement', 'MedicinalProductDefinition',
     'MessageDefinition', 'MessageHeader', 'NamingSystem',
     'NutritionIntake', 'NutritionOrder', 'NutritionProduct',
@@ -122,7 +115,7 @@ WHERE resource_type IN (
     'PaymentNotice', 'PaymentReconciliation', 'Person', 'PlanDefinition',
     'Provenance', 'RegulatedAuthorization', 'RequestOrchestration',
     'Requirements', 'ResearchStudy', 'ResearchSubject', 'RiskAssessment',
-    'SearchParameter', 'SpecimenDefinition', 'StructureMap',
+    'SearchParameter', 'SpecimenDefinition',
     'Subscription', 'SubscriptionStatus', 'SubscriptionTopic',
     'Substance', 'SubstanceDefinition', 'TerminologyCapabilities', 'VisionPrescription'
 );
@@ -133,14 +126,14 @@ WHERE resource_type IN (
     'Account', 'ActivityDefinition', 'ActorDefinition', 'AdministrableProductDefinition',
     'AdverseEvent', 'AppointmentResponse', 'ArtifactAssessment', 'AuditEvent',
     'Basic', 'BiologicallyDerivedProduct', 'BodyStructure', 'ClinicalUseDefinition',
-    'CompartmentDefinition', 'ConceptMap', 'Contract',
+    'CompartmentDefinition', 'ConceptMap',
     'CoverageEligibilityRequest', 'CoverageEligibilityResponse',
     'DetectedIssue', 'DeviceAlert', 'DeviceAssociation', 'DeviceDefinition',
-    'DeviceMetric', 'DeviceRequest', 'EnrollmentRequest', 'EnrollmentResponse',
+    'DeviceMetric', 'DeviceRequest',
     'EventDefinition', 'Evidence', 'EvidenceVariable', 'ExampleScenario',
     'FamilyMemberHistory', 'GuidanceResponse', 'ImagingSelection', 'ImagingStudy',
-    'ImplementationGuide', 'Ingredient', 'InsurancePlan', 'InsuranceProduct',
-    'Invoice', 'Library', 'ManufacturedItemDefinition', 'Measure', 'MeasureReport',
+    'ImplementationGuide', 'Ingredient',
+    'Library', 'ManufacturedItemDefinition', 'Measure', 'MeasureReport',
     'MedicationDispense', 'MedicationStatement', 'MedicinalProductDefinition',
     'MessageDefinition', 'MessageHeader', 'NamingSystem',
     'NutritionIntake', 'NutritionOrder', 'NutritionProduct',
@@ -149,7 +142,7 @@ WHERE resource_type IN (
     'PaymentNotice', 'PaymentReconciliation', 'Person', 'PlanDefinition',
     'Provenance', 'RegulatedAuthorization', 'RequestOrchestration',
     'Requirements', 'ResearchStudy', 'ResearchSubject', 'RiskAssessment',
-    'SearchParameter', 'SpecimenDefinition', 'StructureMap',
+    'SearchParameter', 'SpecimenDefinition',
     'Subscription', 'SubscriptionStatus', 'SubscriptionTopic',
     'Substance', 'SubstanceDefinition', 'TerminologyCapabilities', 'VisionPrescription'
 );
