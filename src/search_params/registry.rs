@@ -128,7 +128,6 @@ pub fn search_params_for(resource_type: &str) -> &'static [SearchParam] {
         "ConceptMap" => &PARAMS_CONCEPTMAP,
         "Condition" => &PARAMS_CONDITION,
         "Consent" => &PARAMS_CONSENT,
-        "Contract" => &PARAMS_CONTRACT,
         "Coverage" => &PARAMS_COVERAGE,
         "CoverageEligibilityRequest" => &PARAMS_COVERAGEELIGIBILITYREQUEST,
         "CoverageEligibilityResponse" => &PARAMS_COVERAGEELIGIBILITYRESPONSE,
@@ -143,8 +142,6 @@ pub fn search_params_for(resource_type: &str) -> &'static [SearchParam] {
         "DocumentReference" => &PARAMS_DOCUMENTREFERENCE,
         "Encounter" => &PARAMS_ENCOUNTER,
         "Endpoint" => &PARAMS_ENDPOINT,
-        "EnrollmentRequest" => &PARAMS_ENROLLMENTREQUEST,
-        "EnrollmentResponse" => &PARAMS_ENROLLMENTRESPONSE,
         "EpisodeOfCare" => &PARAMS_EPISODEOFCARE,
         "EventDefinition" => &PARAMS_EVENTDEFINITION,
         "Evidence" => &PARAMS_EVIDENCE,
@@ -162,9 +159,6 @@ pub fn search_params_for(resource_type: &str) -> &'static [SearchParam] {
         "Immunization" => &PARAMS_IMMUNIZATION,
         "ImplementationGuide" => &PARAMS_IMPLEMENTATIONGUIDE,
         "Ingredient" => &PARAMS_INGREDIENT,
-        "InsurancePlan" => &PARAMS_INSURANCEPLAN,
-        "InsuranceProduct" => &PARAMS_INSURANCEPRODUCT,
-        "Invoice" => &PARAMS_INVOICE,
         "Library" => &PARAMS_LIBRARY,
         "List" => &PARAMS_LIST,
         "Location" => &PARAMS_LOCATION,
@@ -214,7 +208,6 @@ pub fn search_params_for(resource_type: &str) -> &'static [SearchParam] {
         "Specimen" => &PARAMS_SPECIMEN,
         "SpecimenDefinition" => &PARAMS_SPECIMENDEFINITION,
         "StructureDefinition" => &PARAMS_STRUCTUREDEFINITION,
-        "StructureMap" => &PARAMS_STRUCTUREMAP,
         "Subscription" => &PARAMS_SUBSCRIPTION,
         "SubscriptionTopic" => &PARAMS_SUBSCRIPTIONTOPIC,
         "Substance" => &PARAMS_SUBSTANCE,
@@ -689,7 +682,7 @@ static PARAMS_ALLERGYINTOLERANCE: [SearchParam; 15] = [
     SearchParam {
         code: "last-reaction-date",
         param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["lastReactionOccurrence"]),
+        path: JsonPath::Field(&["lastOccurrence"]),
     },
     SearchParam {
         code: "manifestation-code",
@@ -897,7 +890,7 @@ static PARAMS_ARTIFACTASSESSMENT: [SearchParam; 2] = [
     },
 ];
 
-static PARAMS_AUDITEVENT: [SearchParam; 16] = [
+static PARAMS_AUDITEVENT: [SearchParam; 17] = [
     SearchParam {
         code: "patient",
         param_type: SearchParamType::Reference,
@@ -978,6 +971,11 @@ static PARAMS_AUDITEVENT: [SearchParam; 16] = [
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["type"]),
     },
+    SearchParam {
+        code: "when",
+        param_type: SearchParamType::Date,
+        path: JsonPath::FieldAlternatives(&[&["occurredDateTime"], &["occurredPeriod"]]),
+    },
 ];
 
 static PARAMS_BASIC: [SearchParam; 6] = [
@@ -1013,7 +1011,7 @@ static PARAMS_BASIC: [SearchParam; 6] = [
     },
 ];
 
-static PARAMS_BIOLOGICALLYDERIVEDPRODUCT: [SearchParam; 10] = [
+static PARAMS_BIOLOGICALLYDERIVEDPRODUCT: [SearchParam; 12] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -1040,6 +1038,11 @@ static PARAMS_BIOLOGICALLYDERIVEDPRODUCT: [SearchParam; 10] = [
         path: JsonPath::Field(&["collection", "collector"]),
     },
     SearchParam {
+        code: "organization",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["collection", "sourceOrganization"]),
+    },
+    SearchParam {
         code: "parent",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["parent"]),
@@ -1064,6 +1067,11 @@ static PARAMS_BIOLOGICALLYDERIVEDPRODUCT: [SearchParam; 10] = [
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["identifier"]),
     },
+    SearchParam {
+        code: "therapy-identifier",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["therapyIdentifier"]),
+    },
 ];
 
 static PARAMS_BODYSTRUCTURE: [SearchParam; 5] = [
@@ -1078,12 +1086,12 @@ static PARAMS_BODYSTRUCTURE: [SearchParam; 5] = [
         path: JsonPath::Field(&["patient"]),
     },
     SearchParam {
-        code: "excluded_structure",
+        code: "excluded-structure",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["excludedStructure", "structure"]),
     },
     SearchParam {
-        code: "included_structure",
+        code: "included-structure",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["includedStructure", "structure"]),
     },
@@ -1313,7 +1321,7 @@ static PARAMS_CAREPLAN: [SearchParam; 16] = [
     },
 ];
 
-static PARAMS_CARETEAM: [SearchParam; 7] = [
+static PARAMS_CARETEAM: [SearchParam; 8] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -1323,6 +1331,11 @@ static PARAMS_CARETEAM: [SearchParam; 7] = [
         code: "patient",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["subject", "reference"]),
+    },
+    SearchParam {
+        code: "date",
+        param_type: SearchParamType::Date,
+        path: JsonPath::Field(&["period"]),
     },
     SearchParam {
         code: "category",
@@ -2198,7 +2211,7 @@ static PARAMS_CONCEPTMAP: [SearchParam; 28] = [
     },
 ];
 
-static PARAMS_CONDITION: [SearchParam; 21] = [
+static PARAMS_CONDITION: [SearchParam; 22] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -2240,9 +2253,14 @@ static PARAMS_CONDITION: [SearchParam; 21] = [
         path: JsonPath::Field(&["asserter"]),
     },
     SearchParam {
-        code: "body-site",
+        code: "body-structure-code",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["bodySite"]),
+        path: JsonPath::Field(&["bodyStructure", "concept"]),
+    },
+    SearchParam {
+        code: "body-structure-reference",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["bodyStructure", "reference"]),
     },
     SearchParam {
         code: "category",
@@ -2396,59 +2414,6 @@ static PARAMS_CONSENT: [SearchParam; 18] = [
         code: "verified-date",
         param_type: SearchParamType::Date,
         path: JsonPath::Field(&["verification", "date"]),
-    },
-];
-
-static PARAMS_CONTRACT: [SearchParam; 10] = [
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "patient",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["subject", "reference"]),
-    },
-    SearchParam {
-        code: "authority",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["authority"]),
-    },
-    SearchParam {
-        code: "domain",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["domain"]),
-    },
-    SearchParam {
-        code: "instantiates",
-        param_type: SearchParamType::Uri,
-        path: JsonPath::Field(&["instantiatesUri"]),
-    },
-    SearchParam {
-        code: "issued",
-        param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["issued"]),
-    },
-    SearchParam {
-        code: "signer",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["signer", "party"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-    SearchParam {
-        code: "subject",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["subject"]),
-    },
-    SearchParam {
-        code: "url",
-        param_type: SearchParamType::Uri,
-        path: JsonPath::Field(&["url"]),
     },
 ];
 
@@ -2809,11 +2774,6 @@ static PARAMS_DEVICEALERT: [SearchParam; 22] = [
         path: JsonPath::Field(&["identifier"]),
     },
     SearchParam {
-        code: "indication",
-        param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["signal", "indication"]),
-    },
-    SearchParam {
         code: "location",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["location"]),
@@ -2826,17 +2786,12 @@ static PARAMS_DEVICEALERT: [SearchParam; 22] = [
     SearchParam {
         code: "occurrence",
         param_type: SearchParamType::Date,
-        path: JsonPath::FieldAlternatives(&[&["occurrencePeriod"], &["occurrenceDateTime"]]),
+        path: JsonPath::Field(&["occurrence"]),
     },
     SearchParam {
         code: "patient",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["subject", "reference"]),
-    },
-    SearchParam {
-        code: "presence",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["presence"]),
     },
     SearchParam {
         code: "priority",
@@ -2847,6 +2802,16 @@ static PARAMS_DEVICEALERT: [SearchParam; 22] = [
         code: "procedure",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["procedure"]),
+    },
+    SearchParam {
+        code: "signal-identifier",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["signal", "identifier"]),
+    },
+    SearchParam {
+        code: "signal-period",
+        param_type: SearchParamType::Date,
+        path: JsonPath::Field(&["signal", "period"]),
     },
     SearchParam {
         code: "signal-presence",
@@ -3339,7 +3304,7 @@ static PARAMS_DOCUMENTREFERENCE: [SearchParam; 34] = [
     SearchParam {
         code: "related",
         param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["related"]),
+        path: JsonPath::Field(&["related", "target"]),
     },
     SearchParam {
         code: "relatesto",
@@ -3556,62 +3521,6 @@ static PARAMS_ENDPOINT: [SearchParam; 7] = [
         code: "payload-type",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["payload", "type"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-];
-
-static PARAMS_ENROLLMENTREQUEST: [SearchParam; 5] = [
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "patient",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["candidate", "reference"]),
-    },
-    SearchParam {
-        code: "group",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["candidate", "reference"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-    SearchParam {
-        code: "subject",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["candidate"]),
-    },
-];
-
-static PARAMS_ENROLLMENTRESPONSE: [SearchParam; 5] = [
-    SearchParam {
-        code: "group",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["candidate", "reference"]),
-    },
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "patient",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["candidate", "reference"]),
-    },
-    SearchParam {
-        code: "request",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["request"]),
     },
     SearchParam {
         code: "status",
@@ -4325,7 +4234,7 @@ static PARAMS_GROUP: [SearchParam; 14] = [
     },
 ];
 
-static PARAMS_GUIDANCERESPONSE: [SearchParam; 5] = [
+static PARAMS_GUIDANCERESPONSE: [SearchParam; 10] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -4335,6 +4244,26 @@ static PARAMS_GUIDANCERESPONSE: [SearchParam; 5] = [
         code: "patient",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["subject", "reference"]),
+    },
+    SearchParam {
+        code: "date",
+        param_type: SearchParamType::Date,
+        path: JsonPath::Field(&["occurrenceDateTime"]),
+    },
+    SearchParam {
+        code: "module-code",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["moduleCodeableConcept"]),
+    },
+    SearchParam {
+        code: "module-reference",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["moduleCanonical"]),
+    },
+    SearchParam {
+        code: "module-uri",
+        param_type: SearchParamType::Uri,
+        path: JsonPath::Field(&["moduleUri"]),
     },
     SearchParam {
         code: "request",
@@ -4350,6 +4279,11 @@ static PARAMS_GUIDANCERESPONSE: [SearchParam; 5] = [
         code: "subject",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["subject"]),
+    },
+    SearchParam {
+        code: "topic",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["topic"]),
     },
 ];
 
@@ -4831,170 +4765,6 @@ static PARAMS_INGREDIENT: [SearchParam; 11] = [
     },
 ];
 
-static PARAMS_INSURANCEPLAN: [SearchParam; 5] = [
-    SearchParam {
-        code: "coverage-area",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["coverageArea"]),
-    },
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "network",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["network"]),
-    },
-    SearchParam {
-        code: "product",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["product"]),
-    },
-    SearchParam {
-        code: "type",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["type"]),
-    },
-];
-
-static PARAMS_INSURANCEPRODUCT: [SearchParam; 13] = [
-    SearchParam {
-        code: "administered-by",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["administeredBy"]),
-    },
-    SearchParam {
-        code: "contact-address",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["contact", "address"]),
-    },
-    SearchParam {
-        code: "contact-address-city",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["contact", "address", "city"]),
-    },
-    SearchParam {
-        code: "contact-address-country",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["contact", "address", "country"]),
-    },
-    SearchParam {
-        code: "contact-address-postalcode",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["contact", "address", "postalCode"]),
-    },
-    SearchParam {
-        code: "contact-address-state",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["contact", "address", "state"]),
-    },
-    SearchParam {
-        code: "contact-address-use",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["contact", "address", "use"]),
-    },
-    SearchParam {
-        code: "endpoint",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["endpoint"]),
-    },
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "name",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["name"]),
-    },
-    SearchParam {
-        code: "owned-by",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["ownedBy"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-    SearchParam {
-        code: "type",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["type"]),
-    },
-];
-
-static PARAMS_INVOICE: [SearchParam; 13] = [
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "patient",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["subject", "reference"]),
-    },
-    SearchParam {
-        code: "type",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["type"]),
-    },
-    SearchParam {
-        code: "date",
-        param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["creation"]),
-    },
-    SearchParam {
-        code: "account",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["account"]),
-    },
-    SearchParam {
-        code: "issuer",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["issuer"]),
-    },
-    SearchParam {
-        code: "participant",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["participant", "actor"]),
-    },
-    SearchParam {
-        code: "participant-role",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["participant", "role"]),
-    },
-    SearchParam {
-        code: "recipient",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["recipient"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-    SearchParam {
-        code: "subject",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["subject"]),
-    },
-    SearchParam {
-        code: "totalgross",
-        param_type: SearchParamType::Quantity,
-        path: JsonPath::Field(&["totalGross"]),
-    },
-    SearchParam {
-        code: "totalnet",
-        param_type: SearchParamType::Quantity,
-        path: JsonPath::Field(&["totalNet"]),
-    },
-];
-
 static PARAMS_LIBRARY: [SearchParam; 26] = [
     SearchParam {
         code: "composed-of",
@@ -5153,7 +4923,7 @@ static PARAMS_LIBRARY: [SearchParam; 26] = [
     },
 ];
 
-static PARAMS_LIST: [SearchParam; 12] = [
+static PARAMS_LIST: [SearchParam; 14] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -5178,6 +4948,16 @@ static PARAMS_LIST: [SearchParam; 12] = [
         code: "encounter",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["encounter"]),
+    },
+    SearchParam {
+        code: "contributor",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["contributor"]),
+    },
+    SearchParam {
+        code: "editor",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::FieldAlternatives(&[&["contributor"], &["source"]]),
     },
     SearchParam {
         code: "empty-reason",
@@ -5216,7 +4996,7 @@ static PARAMS_LIST: [SearchParam; 12] = [
     },
 ];
 
-static PARAMS_LOCATION: [SearchParam; 18] = [
+static PARAMS_LOCATION: [SearchParam; 19] = [
     SearchParam {
         code: "address",
         param_type: SearchParamType::String,
@@ -5250,7 +5030,7 @@ static PARAMS_LOCATION: [SearchParam; 18] = [
     SearchParam {
         code: "characteristic",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["form"]),
+        path: JsonPath::Field(&["characteristic"]),
     },
     SearchParam {
         code: "code",
@@ -5261,6 +5041,11 @@ static PARAMS_LOCATION: [SearchParam; 18] = [
         code: "endpoint",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["endpoint"]),
+    },
+    SearchParam {
+        code: "form",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["form"]),
     },
     SearchParam {
         code: "identifier",
@@ -5485,7 +5270,7 @@ static PARAMS_MEASURE: [SearchParam; 24] = [
     },
 ];
 
-static PARAMS_MEASUREREPORT: [SearchParam; 10] = [
+static PARAMS_MEASUREREPORT: [SearchParam; 11] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -5500,6 +5285,11 @@ static PARAMS_MEASUREREPORT: [SearchParam; 10] = [
         code: "date",
         param_type: SearchParamType::Date,
         path: JsonPath::Field(&["date"]),
+    },
+    SearchParam {
+        code: "category",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["category"]),
     },
     SearchParam {
         code: "evaluated-resource",
@@ -5903,11 +5693,26 @@ static PARAMS_MEDICATIONSTATEMENT: [SearchParam; 11] = [
     },
 ];
 
-static PARAMS_MEDICINALPRODUCTDEFINITION: [SearchParam; 16] = [
+static PARAMS_MEDICINALPRODUCTDEFINITION: [SearchParam; 19] = [
     SearchParam {
         code: "characteristic",
         param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["characteristic", "valueCodeableConcept"]),
+    },
+    SearchParam {
+        code: "characteristic-date",
+        param_type: SearchParamType::Date,
+        path: JsonPath::Field(&["characteristic", "valueDate"]),
+    },
+    SearchParam {
+        code: "characteristic-quantity",
+        param_type: SearchParamType::Quantity,
         path: JsonPath::Field(&["characteristic", "valueQuantity"]),
+    },
+    SearchParam {
+        code: "characteristic-string",
+        param_type: SearchParamType::String,
+        path: JsonPath::Field(&["characteristic", "valueMarkdown"]),
     },
     SearchParam {
         code: "characteristic-type",
@@ -6404,7 +6209,7 @@ static PARAMS_NUTRITIONPRODUCT: [SearchParam; 7] = [
     },
 ];
 
-static PARAMS_OBSERVATION: [SearchParam; 36] = [
+static PARAMS_OBSERVATION: [SearchParam; 37] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -6571,6 +6376,11 @@ static PARAMS_OBSERVATION: [SearchParam; 36] = [
         path: JsonPath::Field(&["subject"]),
     },
     SearchParam {
+        code: "supporting-device",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["supportingDevice", "reference"]),
+    },
+    SearchParam {
         code: "value-concept",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["valueCodeableConcept"]),
@@ -6592,7 +6402,7 @@ static PARAMS_OBSERVATION: [SearchParam; 36] = [
     },
 ];
 
-static PARAMS_OBSERVATIONDEFINITION: [SearchParam; 10] = [
+static PARAMS_OBSERVATIONDEFINITION: [SearchParam; 12] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -6642,6 +6452,16 @@ static PARAMS_OBSERVATIONDEFINITION: [SearchParam; 10] = [
         code: "reference",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["bodyStructure", "reference"]),
+    },
+    SearchParam {
+        code: "supporting-device-code",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["supportingDevice", "concept"]),
+    },
+    SearchParam {
+        code: "supporting-device-reference",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["supportingDevice", "reference"]),
     },
 ];
 
@@ -6821,7 +6641,7 @@ static PARAMS_ORGANIZATION: [SearchParam; 12] = [
     },
 ];
 
-static PARAMS_ORGANIZATIONAFFILIATION: [SearchParam; 14] = [
+static PARAMS_ORGANIZATIONAFFILIATION: [SearchParam; 13] = [
     SearchParam {
         code: "active",
         param_type: SearchParamType::Token,
@@ -6856,11 +6676,6 @@ static PARAMS_ORGANIZATIONAFFILIATION: [SearchParam; 14] = [
         code: "location",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["location"]),
-    },
-    SearchParam {
-        code: "network",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["network"]),
     },
     SearchParam {
         code: "participating-organization",
@@ -6937,7 +6752,7 @@ static PARAMS_PACKAGEDPRODUCTDEFINITION: [SearchParam; 11] = [
     },
     SearchParam {
         code: "name",
-        param_type: SearchParamType::Token,
+        param_type: SearchParamType::String,
         path: JsonPath::Field(&["name"]),
     },
     SearchParam {
@@ -7085,7 +6900,12 @@ static PARAMS_PATIENT: [SearchParam; 22] = [
     },
 ];
 
-static PARAMS_PAYMENTNOTICE: [SearchParam; 7] = [
+static PARAMS_PAYMENTNOTICE: [SearchParam; 11] = [
+    SearchParam {
+        code: "claim-identifier",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["claimIdentifier"]),
+    },
     SearchParam {
         code: "created",
         param_type: SearchParamType::Date,
@@ -7097,9 +6917,24 @@ static PARAMS_PAYMENTNOTICE: [SearchParam; 7] = [
         path: JsonPath::Field(&["identifier"]),
     },
     SearchParam {
+        code: "patient",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["patient"]),
+    },
+    SearchParam {
+        code: "payee",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["payee"]),
+    },
+    SearchParam {
         code: "payment-status",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["paymentStatus"]),
+    },
+    SearchParam {
+        code: "recipient",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["recipient"]),
     },
     SearchParam {
         code: "reporter",
@@ -7565,7 +7400,7 @@ static PARAMS_PRACTITIONER: [SearchParam; 20] = [
     },
 ];
 
-static PARAMS_PRACTITIONERROLE: [SearchParam; 16] = [
+static PARAMS_PRACTITIONERROLE: [SearchParam; 15] = [
     SearchParam {
         code: "email",
         param_type: SearchParamType::Token,
@@ -7627,11 +7462,6 @@ static PARAMS_PRACTITIONERROLE: [SearchParam; 16] = [
         path: JsonPath::Field(&["location"]),
     },
     SearchParam {
-        code: "network",
-        param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["network"]),
-    },
-    SearchParam {
         code: "organization",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["organization"]),
@@ -7658,7 +7488,7 @@ static PARAMS_PRACTITIONERROLE: [SearchParam; 16] = [
     },
 ];
 
-static PARAMS_PROCEDURE: [SearchParam; 15] = [
+static PARAMS_PROCEDURE: [SearchParam; 17] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -7692,6 +7522,16 @@ static PARAMS_PROCEDURE: [SearchParam; 15] = [
         code: "based-on",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["basedOn"]),
+    },
+    SearchParam {
+        code: "body-structure-code",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["bodyStructure", "concept"]),
+    },
+    SearchParam {
+        code: "body-structure-reference",
+        param_type: SearchParamType::Reference,
+        path: JsonPath::Field(&["bodyStructure", "reference"]),
     },
     SearchParam {
         code: "category",
@@ -7804,7 +7644,7 @@ static PARAMS_PROVENANCE: [SearchParam; 13] = [
     SearchParam {
         code: "when",
         param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["occurredDateTime"]),
+        path: JsonPath::FieldAlternatives(&[&["occurredDateTime"], &["occurredPeriod"]]),
     },
 ];
 
@@ -8133,7 +7973,7 @@ static PARAMS_RELATEDPERSON: [SearchParam; 19] = [
     SearchParam {
         code: "role",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["relationship"]),
+        path: JsonPath::Field(&["role"]),
     },
 ];
 
@@ -8790,11 +8630,16 @@ static PARAMS_SERVICEREQUEST: [SearchParam; 23] = [
     },
 ];
 
-static PARAMS_SLOT: [SearchParam; 9] = [
+static PARAMS_SLOT: [SearchParam; 10] = [
     SearchParam {
         code: "appointment-type",
         param_type: SearchParamType::Token,
         path: JsonPath::Field(&["appointmentType"]),
+    },
+    SearchParam {
+        code: "end",
+        param_type: SearchParamType::Date,
+        path: JsonPath::Field(&["end"]),
     },
     SearchParam {
         code: "identifier",
@@ -8855,9 +8700,9 @@ static PARAMS_SPECIMEN: [SearchParam; 14] = [
         path: JsonPath::Field(&["type"]),
     },
     SearchParam {
-        code: "bodysite",
+        code: "bodystructure",
         param_type: SearchParamType::Reference,
-        path: JsonPath::Field(&["collection", "bodySite", "reference"]),
+        path: JsonPath::Field(&["collection", "bodyStructure", "reference"]),
     },
     SearchParam {
         code: "collected",
@@ -8870,7 +8715,7 @@ static PARAMS_SPECIMEN: [SearchParam; 14] = [
     SearchParam {
         code: "collection-device-code",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["collection", "deviceCodeableConcept"]),
+        path: JsonPath::Field(&["collection", "device", "concept"]),
     },
     SearchParam {
         code: "collector",
@@ -8880,7 +8725,7 @@ static PARAMS_SPECIMEN: [SearchParam; 14] = [
     SearchParam {
         code: "container-device-code",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["container", "deviceCodeableConcept"]),
+        path: JsonPath::Field(&["container", "device", "concept"]),
     },
     SearchParam {
         code: "parent",
@@ -8895,7 +8740,7 @@ static PARAMS_SPECIMEN: [SearchParam; 14] = [
     SearchParam {
         code: "processing-device-code",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["processing", "deviceCodeableConcept"]),
+        path: JsonPath::Field(&["processing", "device", "concept"]),
     },
     SearchParam {
         code: "request",
@@ -8938,7 +8783,7 @@ static PARAMS_SPECIMENDEFINITION: [SearchParam; 9] = [
     SearchParam {
         code: "container",
         param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["typeTested", "container", "type"]),
+        path: JsonPath::Field(&["typeTested", "container", "deviceCodeableConcept"]),
     },
     SearchParam {
         code: "experimental",
@@ -9087,79 +8932,6 @@ static PARAMS_STRUCTUREDEFINITION: [SearchParam; 25] = [
         code: "valueset",
         param_type: SearchParamType::Reference,
         path: JsonPath::Field(&["snapshot", "element", "binding", "valueSet"]),
-    },
-];
-
-static PARAMS_STRUCTUREMAP: [SearchParam; 14] = [
-    SearchParam {
-        code: "context",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["useContext", "valueCodeableConcept"]),
-    },
-    SearchParam {
-        code: "context-quantity",
-        param_type: SearchParamType::Quantity,
-        path: JsonPath::Field(&["useContext", "valueQuantity"]),
-    },
-    SearchParam {
-        code: "context-type",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["useContext", "code"]),
-    },
-    SearchParam {
-        code: "date",
-        param_type: SearchParamType::Date,
-        path: JsonPath::Field(&["date"]),
-    },
-    SearchParam {
-        code: "description",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["description"]),
-    },
-    SearchParam {
-        code: "identifier",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["identifier"]),
-    },
-    SearchParam {
-        code: "jurisdiction",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["jurisdiction"]),
-    },
-    SearchParam {
-        code: "name",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["name"]),
-    },
-    SearchParam {
-        code: "publisher",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["publisher"]),
-    },
-    SearchParam {
-        code: "status",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["status"]),
-    },
-    SearchParam {
-        code: "title",
-        param_type: SearchParamType::String,
-        path: JsonPath::Field(&["title"]),
-    },
-    SearchParam {
-        code: "url",
-        param_type: SearchParamType::Uri,
-        path: JsonPath::Field(&["url"]),
-    },
-    SearchParam {
-        code: "version",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["version"]),
-    },
-    SearchParam {
-        code: "experimental",
-        param_type: SearchParamType::Token,
-        path: JsonPath::Field(&["experimental"]),
     },
 ];
 
@@ -9669,7 +9441,7 @@ static PARAMS_VALUESET: [SearchParam; 20] = [
     },
 ];
 
-static PARAMS_VISIONPRESCRIPTION: [SearchParam; 7] = [
+static PARAMS_VISIONPRESCRIPTION: [SearchParam; 8] = [
     SearchParam {
         code: "identifier",
         param_type: SearchParamType::Token,
@@ -9689,6 +9461,11 @@ static PARAMS_VISIONPRESCRIPTION: [SearchParam; 7] = [
         code: "datewritten",
         param_type: SearchParamType::Date,
         path: JsonPath::Field(&["dateWritten"]),
+    },
+    SearchParam {
+        code: "intent",
+        param_type: SearchParamType::Token,
+        path: JsonPath::Field(&["intent"]),
     },
     SearchParam {
         code: "prescriber",

@@ -44,12 +44,12 @@ Totals on 2026-12-01: **380 unit tests** and **298 integration tests**, all agai
 
 - `scripts/e2e_examples.py` — Starts real infrastructure, downloads HL7 example data if needed, launches the server in native or Docker mode, then scans both the local `examples/` directory and `references/fhir-test-cases/r5/examples/` by parsing each file's top-level `resourceType`. It validates all resource-bearing JSON files in parallel over real HTTP, classifying each as accepted, schema-invalid, unsupported resource type, or payload-too-large for oversized payloads, and can finish with a CRUD smoke flow.
 
-Current full-scan baseline (`scripts/e2e_baseline.json`), using the pinned FHIR 6.0.0-ballot4 examples archive plus the `fhir-test-cases` R5 examples:
+Current full-scan baseline (`scripts/e2e_baseline.json`), using the pinned FHIR 6.0.0-ballot5 examples archive plus the `fhir-test-cases` R5 examples:
 
-- 2500 example files scanned.
-- 2402 accepted by the current server and bundled schema.
-- 74 rejected with `OperationOutcome` validation errors (57 fail the official ballot4 JSON schema itself; the rest fail the server's secondary datatype checks).
-- 6 unsupported resource types: R5 types removed in R6 (`ClinicalImpression`, `DeviceUseStatement`, `GraphDefinition`, `Linkage`, `MolecularSequence`, `SupplyDelivery`).
+- 2566 example files scanned.
+- 2461 accepted by the current server and bundled schema.
+- 65 rejected with `OperationOutcome` validation errors, all failing the official ballot5 JSON schema itself (mostly R5 test cases that predate R6 changes).
+- 21 unsupported resource types: R5 types removed in R6 (`ClinicalImpression`, `DeviceUseStatement`, `GraphDefinition`, `Linkage`, `MolecularSequence`, `SupplyDelivery`), and the types ballot5 drops from core while still shipping examples for them (`Contract`, `EnrollmentRequest`, `EnrollmentResponse`, `InsurancePlan`, `InsuranceProduct`, `Invoice`, `StructureMap`).
 - 3 specification Bundles larger than the 10 MB request limit (`413`).
 - 14 `AuditEvent` examples rejected with `405`: AuditEvents are written by the server only.
 - 1 transport-limited oversized bundle (`profiles-resources.json`, ~45 MB).

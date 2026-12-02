@@ -28,6 +28,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 SERVER_DIR = ROOT_DIR
 EXAMPLES_DIR = ROOT_DIR / "examples"
 EXAMPLES_ZIP = EXAMPLES_DIR / "examples-json.zip"
+EXAMPLES_MARKER = EXAMPLES_DIR / ".examples-sha256"
 COMPOSE_FILE = ROOT_DIR / "compose.e2e.yaml"
 BASELINE_FILE = ROOT_DIR / "scripts" / "e2e_baseline.json"
 
@@ -35,11 +36,11 @@ BASELINE_FILE = ROOT_DIR / "scripts" / "e2e_baseline.json"
 FHIR_TEST_CASES_DIR = ROOT_DIR / "references" / "fhir-test-cases"
 R5_EXAMPLES_DIR = FHIR_TEST_CASES_DIR / "r5" / "examples"
 
-# Pin the immutable FHIR 6.0.0-ballot4 release archive, the same release as the
+# Pin the immutable FHIR 6.0.0-ballot5 release archive, the same release as the
 # bundled fhir.schema.json. build.fhir.org is a continuous build whose content
 # (and therefore checksum) changes without notice.
-EXAMPLES_URL = "https://hl7.org/fhir/6.0.0-ballot4/examples-json.zip"
-EXAMPLES_SHA256 = "33341524776ceb2a0c9711fa076ee6f44327e888050b3f4833113f83a932047a"
+EXAMPLES_URL = "https://hl7.org/fhir/6.0.0-ballot5/examples-json.zip"
+EXAMPLES_SHA256 = "1964653e5c6be0a82b72db0209ac0b95267aee68082e85fbfe58141af643dce6"
 # Resource types the server owns: it records AuditEvents itself and serves
 # them read-only, so client POSTs are rejected with 405 by design.
 SERVER_MANAGED_TYPES = frozenset({"AuditEvent"})
@@ -228,9 +229,15 @@ def create_jwt(tenant_id: str) -> str:
 
 def ensure_examples_data() -> None:
     EXAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-    if any(EXAMPLES_DIR.glob("*.json")):
+    # The marker records which archive the extracted files came from, so a
+    # bump of the pinned release replaces a stale extraction.
+    if EXAMPLES_MARKER.exists() and EXAMPLES_MARKER.read_text().strip() == EXAMPLES_SHA256:
         return
+    for stale in EXAMPLES_DIR.glob("*.json"):
+        stale.unlink()
 
+    if EXAMPLES_ZIP.exists() and hashlib.sha256(EXAMPLES_ZIP.read_bytes()).hexdigest() != EXAMPLES_SHA256:
+        EXAMPLES_ZIP.unlink()
     if not EXAMPLES_ZIP.exists():
         log(f"downloading FHIR examples archive from {EXAMPLES_URL}")
         with urllib.request.urlopen(EXAMPLES_URL) as response:
@@ -248,6 +255,7 @@ def ensure_examples_data() -> None:
 
     if not any(EXAMPLES_DIR.glob("*.json")):
         raise E2EError(f"no JSON files found in {EXAMPLES_DIR} after extraction")
+    EXAMPLES_MARKER.write_text(EXAMPLES_SHA256 + "\n")
 
 
 def wait_for_port(host: str, port: int, timeout_seconds: float) -> None:
@@ -724,7 +732,7 @@ def delete_resource(base_url: str, token: str, resource: JsonObject) -> None:
         f"{base_url}/fhir/{resource_type}/{resource_id}",
         token=token,
     )
-    assert_equal(status, 404, f"read deleted {resource_type}/{resource_id}")
+    assert_equal(status, 410, f"read deleted {resource_type}/{resource_id}")
     assert_true(isinstance(body, dict), "deleted resource response should be OperationOutcome")
     assert_equal(body.get("resourceType"), "OperationOutcome", "deleted resource should return OperationOutcome")
 

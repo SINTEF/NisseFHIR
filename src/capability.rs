@@ -182,7 +182,7 @@ pub fn capability_statement(base_url: &str, cors_enabled: bool) -> Value {
             "name": "NisseFHIR",
             "version": version
         },
-        "fhirVersion": "6.0.0-ballot4",
+        "fhirVersion": "6.0.0-ballot5",
         "format": ["json", "application/fhir+json"],
         "patchFormat": ["application/json-patch+json"],
         "rest": [{
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn capability_has_correct_fhir_version() {
         let value = capability_statement("http://localhost:8080/fhir");
-        assert_eq!(value["fhirVersion"], "6.0.0-ballot4");
+        assert_eq!(value["fhirVersion"], "6.0.0-ballot5");
     }
 
     #[test]

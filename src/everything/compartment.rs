@@ -36,6 +36,6 @@ mod tests {
             .iter()
             .filter(|resource_type| is_direct_patient_compartment_type(resource_type))
             .count();
-        assert_eq!(direct_count, 62, "R6 direct compartment coverage changed");
+        assert_eq!(direct_count, 59, "R6 direct compartment coverage changed");
     }
 }
