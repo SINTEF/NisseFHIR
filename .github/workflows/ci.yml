@@ -294,7 +294,7 @@ jobs:
 
       - name: Upload E2E failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-${{ matrix.mode }}-${{ github.run_id }}
           path: e2e-artifacts/
