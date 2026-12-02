@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A reference index (`fhir_resource_references`) with one row per search parameter, element and target, maintained transactionally on every write.
 - Failed authentication is now visible: `nissefhir_auth_failures_total` by bounded reason and route, and a rate-limited structured log with correlation ID, reason, route and client IP (never the token or claimed identity). `TRUSTED_PROXY_HOPS` declares how many reverse proxies may be trusted in `X-Forwarded-For`; by default the header is ignored.
 - Bulk Data `$export` at system, Patient and Group level (`_type`, `_since`, NDJSON). Stateless: the status URL carries a signed export description, the manifest is immediate, and files stream the version history as of `transactionTime`.
-- Error-severity invariants of the common complex datatypes are enforced: the Quantity family (`qty-3`, `age-1`, `cnt-3`, `dis-1`, `drt-1`), `rng-2`, `rat-1`, `ratrng-1`/`-2`, `sdd-1`, `ref-2`, Timing `tim-1`–`tim-12`, `dos-1`, `dosdet-1`, `av-1`, `exp-1`, `rlt-1`/`-2`, `trd-1` and `drq-1`/`-2`, alongside the existing `att-1`, `cpt-2` and `per-1`. Violations report issue code `invariant` (previously `invalid` for the existing ones) and name the invariant key. None of the official ballot4 examples violates them.
+- Error-severity invariants of the common complex datatypes are enforced: the Quantity family (`qty-3`, `age-1`, `cnt-3`, `dis-1`, `drt-1`), `rng-2`, `rat-1`, `ratrng-1`/`-2`, `sdd-1`, `ref-2`, Timing `tim-1`–`tim-12`, `dos-1`, `dosdet-1`, `av-1`, `exp-1`, `rlt-1`/`-2`, `trd-1` and `drq-1`/`-2`, alongside the existing `att-1`, `cpt-2` and `per-1`. Violations report issue code `invariant` (previously `invalid` for the existing ones) and name the invariant key. None of the official ballot5 examples violates them.
 - `_total=none` skips counting all matches and omits `Bundle.total`; `estimate` and `accurate` return the exact count.
 - Helm chart: `config.trustedProxyHops` sets `TRUSTED_PROXY_HOPS` (render-validated, 0–16).
 - `vread` (`GET [type]/[id]/_history/[vid]`), advertised in the CapabilityStatement.
@@ -45,13 +45,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- FHIR `url` values may be relative references (`Binary/123`, as `Attachment.url` allows), and `uri`/`url` values may carry characters clients routinely leave unencoded, such as the `|` of a token search or non-ASCII text. Malformed references (an unclosed IPv6 host, a bad `%` escape) are still rejected.
 - Reading a deleted resource answers `410 Gone` instead of `404`.
 - `Last-Modified` is an HTTP-date (`Wed, 02 Dec 2026 12:31:48 GMT`) instead of an RFC 3339 timestamp.
 - `scripts/generate_static_jwt.py` always sets `sub` (default `dev-user`); `--tenant` is optional and can be combined with it.
 - Server errors (`500`) are logged with the database SQLSTATE or internal message, never with stored or submitted values.
-- The CapabilityStatement advertises FHIR `6.0.0-ballot4`, the version of the bundled JSON schema (it previously claimed `6.0.0-ballot3`).
+- FHIR definitions are upgraded to `6.0.0-ballot5` (2nd Full Ballot, July 2026): the bundled JSON schema, the search parameter registry and the resource partitions. The CapabilityStatement advertises `6.0.0-ballot5` (it previously claimed `6.0.0-ballot3`).
+- Contract, EnrollmentRequest, EnrollmentResponse, InsurancePlan, InsuranceProduct, Invoice and StructureMap are no longer supported: ballot5 drops them from the core resource list and the JSON schema (they are moving out of core, towards Additional Resources); DeviceAlert `occurrence` is a plain element instead of a choice type. The stale `Media` partition is dropped.
 - `POST` ignores client-supplied ids and always assigns a server id.
-- The E2E harness uses the immutable FHIR 6.0.0-ballot4 examples archive instead of the continuously changing `build.fhir.org` snapshot, whose checksum changes without notice.
+- The E2E harness uses the immutable FHIR 6.0.0-ballot5 examples archive instead of the continuously changing `build.fhir.org` snapshot, whose checksum changes without notice.
 - The reference-only `references/fhir-reference-repository` and `references/rusty-valkey-forward-auth` submodules are no longer checked out by recursive clones (`update = none`); fetch them with `git submodule update --init --checkout <path>`.
 - The Rust toolchain is pinned in `rust-toolchain.toml`.
 - `docker-compose.yml` is renamed `compose.yaml`.

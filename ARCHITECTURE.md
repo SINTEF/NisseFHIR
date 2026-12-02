@@ -8,7 +8,7 @@ Lightweight FHIR 6.0 server implementation in Rust.
 - PostgreSQL-backed storage (`JSONB`), partitioned by resource type, with version history
 - Multi-tenant context from JWT (`tenant`/`sub` claim)
 - Mandatory bearer-token authentication with configurable JWT verification
-- FHIR JSON Schema validation backed by the bundled `fhir.schema.json` (6.0.0-ballot4)
+- FHIR JSON Schema validation backed by the bundled `fhir.schema.json` (6.0.0-ballot5)
 - Secondary validation the schema cannot express: calendar-valid dates and integer ranges, URI forms, and the error-severity invariants of common complex datatypes (issue code `invariant`)
 - Decimals are kept exactly as written (`1.50` stays `1.50`)
 - FHIR `OperationOutcome` error responses

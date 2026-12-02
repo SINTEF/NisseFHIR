@@ -76,7 +76,6 @@ CREATE TABLE fhir_res_healthcareservice PARTITION OF fhir_resources FOR VALUES I
 CREATE TABLE fhir_res_endpoint          PARTITION OF fhir_resources FOR VALUES IN ('Endpoint');
 CREATE TABLE fhir_res_communication     PARTITION OF fhir_resources FOR VALUES IN ('Communication');
 CREATE TABLE fhir_res_communicationrequest PARTITION OF fhir_resources FOR VALUES IN ('CommunicationRequest');
-CREATE TABLE fhir_res_media             PARTITION OF fhir_resources FOR VALUES IN ('Media');
 CREATE TABLE fhir_res_binary            PARTITION OF fhir_resources FOR VALUES IN ('Binary');
 
 -- Default partition catches any resource type not explicitly listed above.
