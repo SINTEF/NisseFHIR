@@ -822,7 +822,7 @@ dependencies = [
  "chrono",
  "fluent-uri",
  "futures-util",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http",
  "http-body-util",
  "json-patch",
