@@ -34,12 +34,14 @@ impl std::fmt::Debug for AuthConfig {
 
 /// Convenience constructors that produce a `Static` variant (backward-compat).
 impl AuthConfig {
-    pub fn from_hmac_secret(algorithm: Algorithm, secret: &str) -> Self {
+    pub fn from_hmac_secret(algorithm: Algorithm, secret: &str) -> Result<Self> {
         let validation = build_validation(algorithm, None, None);
-        Self::Static(StaticKeyConfig {
-            decoding_key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+        Ok(Self::Static(StaticKeyConfig {
+            decoding_key: Arc::new(
+                DecodingKey::from_secret(secret.as_bytes()).context("invalid HMAC secret")?,
+            ),
             validation: Arc::new(validation),
-        })
+        }))
     }
 
     pub fn from_rsa_pem(algorithm: Algorithm, pem: &str) -> Result<Self> {
@@ -77,12 +79,14 @@ impl StaticKeyConfig {
         secret: &str,
         issuer: Option<&str>,
         audience: Option<&str>,
-    ) -> Self {
+    ) -> Result<Self> {
         let validation = build_validation(algorithm, issuer, audience);
-        Self {
-            decoding_key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+        Ok(Self {
+            decoding_key: Arc::new(
+                DecodingKey::from_secret(secret.as_bytes()).context("invalid HMAC secret")?,
+            ),
             validation: Arc::new(validation),
-        }
+        })
     }
 
     pub fn from_rsa_pem(pem: &str, validation: Validation) -> Result<Self> {
@@ -382,14 +386,14 @@ mod tests {
     const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     fn make_config() -> AuthConfig {
-        AuthConfig::from_hmac_secret(Algorithm::HS256, TEST_SECRET)
+        AuthConfig::from_hmac_secret(Algorithm::HS256, TEST_SECRET).unwrap()
     }
 
     fn encode_claims(claims: &Claims) -> String {
         encode(
             &Header::default(),
             claims,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .expect("token should encode")
     }
@@ -450,7 +454,7 @@ mod tests {
         let forged = encode(
             &Header::default(),
             &claims(Some("t"), 4_102_444_800),
-            &EncodingKey::from_secret(b"another-secret-another-secret-123"),
+            &EncodingKey::from_secret(b"another-secret-another-secret-123").unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -491,7 +495,7 @@ mod tests {
                 resource_types: None,
                 exp: Some(4_102_444_800),
             },
-            &EncodingKey::from_secret("wrong-secret-wrong-secret-wrong!!".as_bytes()),
+            &EncodingKey::from_secret("wrong-secret-wrong-secret-wrong!!".as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -739,7 +743,7 @@ mod tests {
                 resource_types: None,
                 exp: Some(4_102_444_800),
             },
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -830,7 +834,8 @@ mod tests {
     #[test]
     fn static_key_config_new() {
         let cfg =
-            super::StaticKeyConfig::new(Algorithm::HS256, TEST_SECRET, Some("iss"), Some("aud"));
+            super::StaticKeyConfig::new(Algorithm::HS256, TEST_SECRET, Some("iss"), Some("aud"))
+                .unwrap();
         // Verify the config was constructed with issuer/audience validation.
         // A token with the matching iss and aud should succeed.
         let token = encode(
@@ -841,7 +846,7 @@ mod tests {
                 "iss": "iss",
                 "aud": "aud",
             }),
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -1189,7 +1194,7 @@ mod tests {
                 resource_types: None,
                 exp: Some(4_102_444_800),
             },
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -1247,7 +1252,7 @@ mod tests {
                 "iss": "https://issuer.example.com",
                 "aud": "my-audience",
             }),
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
 

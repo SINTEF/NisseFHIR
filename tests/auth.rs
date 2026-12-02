@@ -86,7 +86,8 @@ async fn token_with_wrong_secret_is_rejected() {
             resource_types: None,
             exp: 4_102_444_800,
         },
-        &jsonwebtoken::EncodingKey::from_secret("wrong-secret-wrong-secret-wrong!!".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("wrong-secret-wrong-secret-wrong!!".as_bytes())
+            .unwrap(),
     )
     .unwrap();
 
@@ -109,7 +110,7 @@ async fn token_missing_exp_is_rejected() {
             resource_types: None,
             exp: None,
         },
-        &jsonwebtoken::EncodingKey::from_secret(common::TEST_JWT_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(common::TEST_JWT_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
 

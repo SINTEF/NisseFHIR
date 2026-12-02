@@ -420,7 +420,7 @@ async fn metrics_end_to_end() {
             resource_types: None,
             exp: 4_102_444_800,
         },
-        &jsonwebtoken::EncodingKey::from_secret(b"another-secret-another-secret-123"),
+        &jsonwebtoken::EncodingKey::from_secret(b"another-secret-another-secret-123").unwrap(),
     )
     .unwrap();
     let attempts = [
