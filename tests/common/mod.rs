@@ -83,7 +83,8 @@ pub fn build_test_app_with_geo_mode(
         store: PgStore::new(pool, geo_mode)
             .with_fhir_base_url("http://localhost:8080/fhir")
             .expect("test FHIR base URL must be valid"),
-        auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_JWT_SECRET),
+        auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_JWT_SECRET)
+            .unwrap(),
         fhir_base_url: "http://localhost:8080/fhir".to_owned(),
         search: SearchConfig {
             default_count: 50,
@@ -104,7 +105,7 @@ pub fn create_test_token(claims: &TestClaims) -> String {
     encode(
         &Header::default(),
         claims,
-        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()).unwrap(),
     )
     .expect("token encoding should succeed")
 }

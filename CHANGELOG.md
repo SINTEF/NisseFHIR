@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Dependencies updated: `jsonschema` 0.64, `jsonwebtoken` 12 (empty HMAC keys are now rejected when the key is built), `hmac` 0.13 / `sha2` 0.11, `json-patch` 5, `base64` 0.23, `http` 1.6, and a lockfile refresh. `metrics` stays at 0.24 until `metrics-process` supports 0.25. Dependabot now opens security updates only.
 - FHIR `url` values may be relative references (`Binary/123`, as `Attachment.url` allows), and `uri`/`url` values may carry characters clients routinely leave unencoded, such as the `|` of a token search or non-ASCII text. Malformed references (an unclosed IPv6 host, a bad `%` escape) are still rejected.
 - Reading a deleted resource answers `410 Gone` instead of `404`.
 - `Last-Modified` is an HTTP-date (`Wed, 02 Dec 2026 12:31:48 GMT`) instead of an RFC 3339 timestamp.

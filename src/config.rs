@@ -234,7 +234,10 @@ fn load_static_auth(issuer: Option<&str>, audience: Option<&str>) -> Result<Auth
             validate_hmac_secret(&secret)?;
             maybe_warn_on_development_secret(&secret);
             Ok(AuthConfig::Static(StaticKeyConfig {
-                decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())),
+                decoding_key: Arc::new(
+                    jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
+                        .context("invalid JWT_SECRET")?,
+                ),
                 validation: Arc::new(validation),
             }))
         }
