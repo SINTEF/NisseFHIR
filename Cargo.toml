@@ -12,7 +12,7 @@ fluent-uri = "0.4.1"
 futures-util = { version = "0.3", default-features = false }
 hmac = "0.12"
 http = "1.3"
-json-patch = "4.1"
+json-patch = "5.0"
 # arbitrary-precision keeps FHIR decimals exactly as written (1.50 is not
 # 1.5); the bundled schema needs no remote or file $ref resolution.
 jsonschema = { version = "0.49", default-features = false, features = ["arbitrary-precision"] }
