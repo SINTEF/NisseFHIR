@@ -129,6 +129,19 @@ pub fn validate_search_filter(param: &SearchParam, values: &[String]) -> Result<
         )));
     }
 
+    if param.param_type == SearchParamType::Token
+        && !matches!(param.path, JsonPath::ResourceId)
+        && values.iter().any(|value| {
+            let (system, code) = parse_token_value(value);
+            code.is_empty() && system.is_none_or(|system| system.is_empty())
+        })
+    {
+        return Err(AppError::BadRequest(format!(
+            "search parameter '{}' needs a code, a system, or both",
+            param.code
+        )));
+    }
+
     if matches!(param.param_type, SearchParamType::Date) {
         for value in values {
             super::date::parse_fhir_date_value(value).map_err(AppError::BadRequest)?;
@@ -190,7 +203,7 @@ fn push_search_filter_value(
             push_string_filter(query, &filter.param.path, value, filter.modifier)
         }
         SearchParamType::Token => push_token_filter(query, &filter.param.path, value),
-        SearchParamType::Reference => push_reference_filter(query, &filter.param.path, value),
+        SearchParamType::Reference => push_reference_search(query, filter.param, value),
         SearchParamType::Date => push_date_filter(query, &filter.param.path, value),
         SearchParamType::Uri => push_uri_filter(query, &filter.param.path, value),
         SearchParamType::Number => push_number_filter(query, &filter.param.path, value),
@@ -378,10 +391,17 @@ fn push_string_nested_field(
         query.push(mode.operator());
         query.push_bind(pattern.to_owned());
 
-        // Also search in sub-arrays (e.g., name.given is an array of strings)
-        query.push(" OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(elem->'");
+        // Also search in sub-arrays (e.g., name.given is an array of strings).
+        // The child is often a scalar (name.family, address.city), and
+        // PostgreSQL does not short-circuit OR, so only arrays may reach
+        // jsonb_array_elements_text: a scalar there aborts the whole query.
+        query.push(
+            " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(elem->'",
+        );
         query.push(child);
-        query.push("', '[]'::jsonb)) AS subelem WHERE ");
+        query.push("') = 'array' THEN elem->'");
+        query.push(child);
+        query.push("' ELSE '[]'::jsonb END) AS subelem WHERE ");
         if !matches!(mode, StringMatch::Exact) {
             query.push("lower(");
         }
@@ -467,8 +487,10 @@ fn push_token_filter(query: &mut QueryBuilder<Postgres>, path: &JsonPath, value:
     // Token search supports:
     // - [code]: match the code/value in any system
     // - [system|code]: match both system and code
+    // - [system|]: match any code in the system
     // - [|code]: match code with no system
     let (system, code) = parse_token_value(value);
+    let code_filter = (!code.is_empty()).then_some(code.as_str());
 
     match path {
         JsonPath::ResourceId => {
@@ -478,9 +500,9 @@ fn push_token_filter(query: &mut QueryBuilder<Postgres>, path: &JsonPath, value:
         JsonPath::Field(segments) => {
             if segments.len() == 1 {
                 let field = segments[0];
-                push_token_single_field(query, field, system.as_deref(), &code);
+                push_token_single_field(query, field, system.as_deref(), code_filter);
             } else {
-                push_token_nested_field(query, segments, system.as_deref(), &code);
+                push_token_nested_field(query, segments, system.as_deref(), code_filter);
             }
         }
         JsonPath::WhereFilter {
@@ -496,7 +518,7 @@ fn push_token_filter(query: &mut QueryBuilder<Postgres>, path: &JsonPath, value:
                 filter_value,
                 suffix,
                 system.as_deref(),
-                &code,
+                code_filter,
             );
         }
         JsonPath::Exists(segments) => {
@@ -529,71 +551,98 @@ fn push_token_filter(query: &mut QueryBuilder<Postgres>, path: &JsonPath, value:
     }
 }
 
+/// Push `jsonb_build_object(...)` holding the present token parts, for a JSON
+/// containment test: `code_key` (`code` for a Coding, `value` for an
+/// Identifier) when a code is given, and `system` when a system is given.
+fn push_token_object(
+    query: &mut QueryBuilder<Postgres>,
+    code_key: &str,
+    system: Option<&str>,
+    code: Option<&str>,
+) {
+    query.push("jsonb_build_object(");
+    if let Some(code) = code {
+        query.push("'");
+        query.push(code_key);
+        query.push("', to_jsonb(");
+        query.push_bind(code.to_owned());
+        query.push("::text)");
+    }
+    if let Some(system) = system {
+        if code.is_some() {
+            query.push(", ");
+        }
+        query.push("'system', to_jsonb(");
+        query.push_bind(system.to_owned());
+        query.push("::text)");
+    }
+    query.push(")");
+}
+
+/// Push ` AND elem->>'<code_key>' = code` and ` AND elem->>'system' = system`
+/// for the present token parts.
+fn push_token_element_predicates(
+    query: &mut QueryBuilder<Postgres>,
+    code_key: &str,
+    system: Option<&str>,
+    code: Option<&str>,
+) {
+    if let Some(code) = code {
+        query.push(" AND elem->>'");
+        query.push(code_key);
+        query.push("' = ");
+        query.push_bind(code.to_owned());
+    }
+    if let Some(system) = system {
+        query.push(" AND elem->>'system' = ");
+        query.push_bind(system.to_owned());
+    }
+}
+
 fn push_token_single_field(
     query: &mut QueryBuilder<Postgres>,
     field: &str,
     system: Option<&str>,
-    code: &str,
+    code: Option<&str>,
 ) {
     // Token fields can be:
     // 1. A simple scalar (status, active, gender) -> exact match on text value
     // 2. An array of Identifier/CodeableConcept objects -> containment check
     // 3. A CodeableConcept object -> check coding array
-
-    // For scalar values (most common for status, gender, active, etc.)
-    // Also handle array fields like identifier
     match field {
         "identifier" => push_token_identifier(query, field, system, code),
         _ => {
-            // Try scalar match first, then coding match, then identifier match
-            query.push(" AND (resource->>'");
-            query.push(field);
-            query.push("' = ");
-            query.push_bind(code.to_owned());
-
-            // Also check CodeableConcept.coding with JSON containment so a
-            // GIN index on (resource->'<field>'->'coding') can be used.
-            query.push(" OR resource->'");
-            query.push(field);
-            query.push("'->'coding' @> jsonb_build_array(jsonb_build_object('code', to_jsonb(");
-            query.push_bind(code.to_owned());
-            query.push("::text)");
-
-            if let Some(sys) = system {
-                query.push(", 'system', to_jsonb(");
-                query.push_bind(sys.to_owned());
-                query.push("::text)");
+            query.push(" AND (FALSE");
+            // A scalar `code` element carries no system of its own; as before,
+            // a `system|code` search still matches it on the code.
+            if let Some(code) = code {
+                query.push(" OR resource->>'");
+                query.push(field);
+                query.push("' = ");
+                query.push_bind(code.to_owned());
             }
 
-            query.push("))");
+            // CodeableConcept.coding with JSON containment so a GIN index on
+            // (resource->'<field>'->'coding') can be used.
+            query.push(" OR resource->'");
+            query.push(field);
+            query.push("'->'coding' @> jsonb_build_array(");
+            push_token_object(query, "code", system, code);
+            query.push(")");
 
-            // Also check if it's an array of CodeableConcept
+            // An array of CodeableConcept.
+            query.push(" OR resource->'");
+            query.push(field);
+            query.push("' @> jsonb_build_array(jsonb_build_object('coding', jsonb_build_array(");
+            push_token_object(query, "code", system, code);
+            query.push(")))");
+
+            // An Identifier or an array of identifiers.
             let arr = safe_array_elements(&format!("resource->'{field}'"));
-            query.push(" OR resource->'");
-            query.push(field);
-            query.push("' @> jsonb_build_array(jsonb_build_object('coding', jsonb_build_array(jsonb_build_object('code', to_jsonb(");
-            query.push_bind(code.to_owned());
-            query.push("::text)");
-
-            if let Some(sys) = system {
-                query.push(", 'system', to_jsonb(");
-                query.push_bind(sys.to_owned());
-                query.push("::text)");
-            }
-
-            query.push("))))");
-
-            // Check array of identifiers
             query.push(format!(
-                " OR EXISTS (SELECT 1 FROM {arr} AS elem WHERE elem->>'value' = "
+                " OR EXISTS (SELECT 1 FROM {arr} AS elem WHERE jsonb_typeof(elem) = 'object'"
             ));
-            query.push_bind(code.to_owned());
-
-            if let Some(sys) = system {
-                query.push(" AND elem->>'system' = ");
-                query.push_bind(sys.to_owned());
-            }
-
+            push_token_element_predicates(query, "value", system, code);
             query.push("))");
         }
     }
@@ -603,7 +652,7 @@ fn push_token_identifier(
     query: &mut QueryBuilder<Postgres>,
     field: &str,
     system: Option<&str>,
-    code: &str,
+    code: Option<&str>,
 ) {
     // Identifier is always an array of {system, value} objects.
     // NOTE: We use a bare `resource->'field'` (no COALESCE) so the GIN
@@ -612,24 +661,16 @@ fn push_token_identifier(
     // in a WHERE clause) — same behaviour as the old COALESCE version.
     query.push(" AND resource->'");
     query.push(field);
-    query.push("' @> jsonb_build_array(jsonb_build_object('value', to_jsonb(");
-    query.push_bind(code.to_owned());
-    query.push("::text)");
-
-    if let Some(sys) = system {
-        query.push(", 'system', to_jsonb(");
-        query.push_bind(sys.to_owned());
-        query.push("::text)");
-    }
-
-    query.push("))");
+    query.push("' @> jsonb_build_array(");
+    push_token_object(query, "value", system, code);
+    query.push(")");
 }
 
 fn push_token_nested_field(
     query: &mut QueryBuilder<Postgres>,
     segments: &[&str],
     system: Option<&str>,
-    code: &str,
+    code: Option<&str>,
 ) {
     // For nested token fields like code.coding, communication.language
     if segments.len() == 2 {
@@ -640,25 +681,28 @@ fn push_token_nested_field(
 
         // Check if it's a coding-style pattern (parent->child->coding)
         // or a direct value pattern
-        query.push(" AND (");
+        query.push(" AND (FALSE");
 
-        // Direct value in nested object
-        query.push(format!(
-            "EXISTS (SELECT 1 FROM {arr} AS elem WHERE elem->>'"
-        ));
-        query.push(child);
-        query.push("' = ");
-        query.push_bind(code.to_owned());
-
-        query.push(")");
+        // Direct value in nested object (no system of its own)
+        if let Some(code) = code {
+            query.push(format!(
+                " OR EXISTS (SELECT 1 FROM {arr} AS elem WHERE elem->>'"
+            ));
+            query.push(child);
+            query.push("' = ");
+            query.push_bind(code.to_owned());
+            query.push(")");
+        }
 
         // Also check CodeableConcept (child has .coding array)
+        let codings = safe_array_elements(&format!("elem->'{child}'->'coding'"));
         query.push(format!(
-            " OR EXISTS (SELECT 1 FROM {arr} AS elem, jsonb_array_elements(COALESCE(elem->'"
+            " OR EXISTS (SELECT 1 FROM {arr} AS elem, {codings} AS coding WHERE TRUE"
         ));
-        query.push(child);
-        query.push("'->'coding', '[]'::jsonb)) AS coding WHERE coding->>'code' = ");
-        query.push_bind(code.to_owned());
+        if let Some(code) = code {
+            query.push(" AND coding->>'code' = ");
+            query.push_bind(code.to_owned());
+        }
 
         if let Some(sys) = system {
             query.push(" AND coding->>'system' = ");
@@ -668,12 +712,20 @@ fn push_token_nested_field(
         query.push(")");
         query.push(")");
     } else {
-        // For deeper nesting, use the full path
+        // For deeper nesting, use the full path: a plain code, so a system
+        // only search cannot match.
         let jsonb_text = build_jsonb_text_path("resource", segments);
-        query.push(" AND ");
-        query.push(&jsonb_text);
-        query.push(" = ");
-        query.push_bind(code.to_owned());
+        match code {
+            Some(code) => {
+                query.push(" AND ");
+                query.push(&jsonb_text);
+                query.push(" = ");
+                query.push_bind(code.to_owned());
+            }
+            None => {
+                query.push(" AND FALSE");
+            }
+        }
     }
 }
 
@@ -684,7 +736,7 @@ fn push_token_where_filter(
     filter_value: &str,
     suffix: &[&str],
     system: Option<&str>,
-    code: &str,
+    code: Option<&str>,
 ) {
     let base_path = build_jsonb_path("resource", base);
     let arr = safe_array_elements(&base_path);
@@ -698,19 +750,20 @@ fn push_token_where_filter(
 
     if suffix.is_empty() {
         // Match the value field of the element
-        query.push(" AND elem->>'value' = ");
-        query.push_bind(code.to_owned());
-
-        if let Some(sys) = system {
-            query.push(" AND elem->>'system' = ");
-            query.push_bind(sys.to_owned());
-        }
+        push_token_element_predicates(query, "value", system, code);
     } else {
         let suffix_text = build_jsonb_text_path("elem", suffix);
-        query.push(" AND ");
-        query.push(&suffix_text);
-        query.push(" = ");
-        query.push_bind(code.to_owned());
+        match code {
+            Some(code) => {
+                query.push(" AND ");
+                query.push(&suffix_text);
+                query.push(" = ");
+                query.push_bind(code.to_owned());
+            }
+            None => {
+                query.push(" AND FALSE");
+            }
+        }
     }
 
     query.push(")");
@@ -749,6 +802,55 @@ fn push_exists_filter(query: &mut QueryBuilder<Postgres>, segments: &[&str], val
 // ---------------------------------------------------------------------------
 // Reference search: match reference strings like "Patient/123"
 // ---------------------------------------------------------------------------
+
+/// A local reference search value: `[id]`, `[type]/[id]` or
+/// `[type]/[id]/_history/[version]`, as `(type, id, version)`.
+fn parse_local_reference_search(value: &str) -> Option<(Option<String>, String, Option<i64>)> {
+    if !value.contains('/') {
+        return crate::fhir::validate_fhir_id(value)
+            .is_ok()
+            .then(|| (None, value.to_owned(), None));
+    }
+    if value.contains(':') {
+        return None;
+    }
+    crate::everything::references::parse_local_reference(value, None)
+        .map(|(resource_type, id, version)| (Some(resource_type), id, version))
+}
+
+/// Reference search. Local values are matched against the normalized
+/// reference index, maintained in the same transaction as each resource, so
+/// `subject=123`, `subject=Patient/123`, absolute local URLs, versioned
+/// references and `where(resolve() is X)` restrictions behave alike. Other
+/// values (absolute URLs to other servers, `urn:` identifiers) are matched
+/// literally against the stored `reference` strings.
+fn push_reference_search(query: &mut QueryBuilder<Postgres>, param: &SearchParam, value: &str) {
+    let unescaped = crate::search::unescape_fhir_value(value);
+    let Some((target_type, target_id, target_version)) = parse_local_reference_search(&unescaped)
+    else {
+        push_reference_filter(query, &param.path, value);
+        return;
+    };
+    query.push(
+        " AND EXISTS (SELECT 1 FROM fhir_resource_references rr \
+         WHERE rr.tenant_id = fhir_resources.tenant_id \
+         AND rr.source_type = fhir_resources.resource_type \
+         AND rr.source_id = fhir_resources.id \
+         AND rr.search_param_code = ",
+    );
+    query.push_bind(param.code);
+    if let Some(target_type) = target_type {
+        query.push(" AND rr.target_type = ");
+        query.push_bind(target_type);
+    }
+    query.push(" AND rr.target_id = ");
+    query.push_bind(target_id);
+    if let Some(version) = target_version {
+        query.push(" AND rr.target_version_id = ");
+        query.push_bind(version);
+    }
+    query.push(")");
+}
 
 fn push_reference_filter(query: &mut QueryBuilder<Postgres>, path: &JsonPath, value: &str) {
     let value = crate::search::unescape_fhir_value(value);
@@ -1456,7 +1558,7 @@ mod tests {
     #[test]
     fn token_single_field_uses_containment_for_codeableconcept() {
         let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
-        push_token_single_field(&mut query, "code", None, "1234-5");
+        push_token_single_field(&mut query, "code", None, Some("1234-5"));
         let sql = query.into_sql().as_str().to_owned();
         assert!(
             sql.contains("resource->'code'->'coding' @> jsonb_build_array(jsonb_build_object('code', to_jsonb("),
@@ -1475,7 +1577,7 @@ mod tests {
             &mut query,
             "category",
             Some("http://loinc.org"),
-            "laboratory",
+            Some("laboratory"),
         );
         let sql = query.into_sql().as_str().to_owned();
         assert!(
@@ -1901,7 +2003,7 @@ mod tests {
             &mut query,
             "identifier",
             Some("http://example.org"),
-            "12345",
+            Some("12345"),
         );
         let sql = query.into_sql().as_str().to_owned();
         assert!(
@@ -1919,7 +2021,7 @@ mod tests {
     #[test]
     fn token_identifier_without_system() {
         let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
-        push_token_identifier(&mut query, "identifier", None, "12345");
+        push_token_identifier(&mut query, "identifier", None, Some("12345"));
         let sql = query.into_sql().as_str().to_owned();
         assert!(
             sql.contains("'value', to_jsonb("),
@@ -1942,7 +2044,7 @@ mod tests {
             &mut query,
             &["code", "coding"],
             Some("http://loinc.org"),
-            "15074-8",
+            Some("15074-8"),
         );
         let sql = query.into_sql().as_str().to_owned();
         assert!(
@@ -1958,7 +2060,7 @@ mod tests {
     #[test]
     fn token_nested_field_deep_nesting() {
         let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
-        push_token_nested_field(&mut query, &["a", "b", "c"], None, "val");
+        push_token_nested_field(&mut query, &["a", "b", "c"], None, Some("val"));
         let sql = query.into_sql().as_str().to_owned();
         assert!(
             sql.contains("resource->'a'->'b'->>'c'"),
@@ -1980,7 +2082,7 @@ mod tests {
             "phone",
             &["value"],
             None,
-            "555-1234",
+            Some("555-1234"),
         );
         let sql = query.into_sql().as_str().to_owned();
         assert!(
@@ -2003,7 +2105,7 @@ mod tests {
             "email",
             &[],
             Some("mailto"),
-            "test@example.com",
+            Some("test@example.com"),
         );
         let sql = query.into_sql().as_str().to_owned();
         assert!(
@@ -2098,9 +2200,52 @@ mod tests {
             "expected status filter, got: {sql}"
         );
         assert!(
-            sql.contains("resource->'subject'->>'reference'"),
-            "expected subject filter, got: {sql}"
+            sql.contains("FROM fhir_resource_references rr")
+                && sql.contains("rr.search_param_code = "),
+            "expected the subject filter to use the reference index, got: {sql}"
         );
+    }
+
+    #[test]
+    fn reference_search_uses_the_index_for_local_values_only() {
+        static PARAM: SearchParam = SearchParam {
+            code: "subject",
+            param_type: SearchParamType::Reference,
+            path: JsonPath::Field(&["subject"]),
+        };
+        let sql_for = |value: &str| {
+            let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
+            push_reference_search(&mut query, &PARAM, value);
+            query.into_sql().as_str().to_owned()
+        };
+        let bare = sql_for("123");
+        assert!(bare.contains("rr.target_id = ") && !bare.contains("rr.target_type"));
+        let typed = sql_for("Patient/123");
+        assert!(typed.contains("rr.target_type = ") && !typed.contains("target_version_id"));
+        assert!(sql_for("Patient/123/_history/2").contains("rr.target_version_id = "));
+        let external = sql_for("https://other.example/fhir/Patient/123");
+        assert!(external.contains("->>'reference' = ") && !external.contains("rr."));
+    }
+
+    #[test]
+    fn nested_string_search_never_unnests_a_scalar() {
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
+        push_string_filter(&mut query, &JsonPath::Field(&["name", "family"]), "x", None);
+        let sql = query.into_sql().as_str().to_owned();
+        assert!(!sql.contains("COALESCE(elem->'family'"), "got: {sql}");
+        assert!(
+            sql.contains("jsonb_typeof(elem->'family') = 'array'"),
+            "got: {sql}"
+        );
+    }
+
+    #[test]
+    fn system_only_token_matches_any_code_in_the_system() {
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM t WHERE 1=1");
+        push_token_filter(&mut query, &JsonPath::Field(&["code"]), "http://loinc.org|");
+        let sql = query.into_sql().as_str().to_owned();
+        assert!(!sql.contains("'code', to_jsonb("), "got: {sql}");
+        assert!(sql.contains("'system', to_jsonb("), "got: {sql}");
     }
 
     #[test]

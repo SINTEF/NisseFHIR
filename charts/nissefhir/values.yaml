@@ -84,6 +84,11 @@ config:
       # name: my-secret
       key: jwt-secret
   # jwksUrl: ""
+  # Required claim checks. jwtAudience is mandatory with jwtMode=jwks: the
+  # identity provider's keys sign tokens for every service it serves, so the
+  # audience is what makes a token valid for this server only.
+  # jwtAudience: "nissefhir"
+  # jwtIssuer: "https://issuer.example.com/realms/example"
 
   # Serve Swagger/OpenAPI docs
   serveDocs: "false"

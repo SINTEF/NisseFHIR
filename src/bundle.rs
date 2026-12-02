@@ -396,7 +396,7 @@ impl EntryError {
             AppError::Unauthorized => {
                 EntryError::Forbidden("missing or invalid bearer token".to_owned())
             }
-            AppError::NotFound => {
+            AppError::NotFound | AppError::Gone => {
                 EntryError::NotFound("requested resource was not found".to_owned())
             }
             AppError::MethodNotAllowed => EntryError::MethodNotAllowed(

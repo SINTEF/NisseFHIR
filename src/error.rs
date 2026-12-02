@@ -30,6 +30,9 @@ pub enum AppError {
     Forbidden,
     #[error("not found")]
     NotFound,
+    /// The resource existed and was deleted (`410 Gone`).
+    #[error("gone")]
+    Gone,
     #[error("method not allowed")]
     MethodNotAllowed,
     #[error("service unavailable")]
@@ -63,6 +66,21 @@ struct OperationOutcomeBody {
     issue: Vec<OperationIssue>,
 }
 
+/// A fixed, value-free name for the kind of a database error.
+fn database_error_kind(error: &sqlx::Error) -> &'static str {
+    match error {
+        sqlx::Error::Database(_) => "database",
+        sqlx::Error::PoolTimedOut => "pool-timed-out",
+        sqlx::Error::PoolClosed => "pool-closed",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Tls(_) => "tls",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::RowNotFound => "row-not-found",
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "decode",
+        _ => "other",
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, issues) = match self {
@@ -85,6 +103,13 @@ impl IntoResponse for AppError {
                 vec![OperationIssue::error(
                     "not-found",
                     "requested resource was not found",
+                )],
+            ),
+            AppError::Gone => (
+                StatusCode::GONE,
+                vec![OperationIssue::error(
+                    "deleted",
+                    "requested resource has been deleted",
                 )],
             ),
             AppError::MethodNotAllowed => (
@@ -133,10 +158,35 @@ impl IntoResponse for AppError {
                 vec![OperationIssue::error("not-supported", message)],
             ),
             AppError::Validation(issues) => (StatusCode::BAD_REQUEST, issues),
-            AppError::Database(_) | AppError::Internal(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                vec![OperationIssue::error("exception", "internal server error")],
-            ),
+            AppError::Database(error) => {
+                // Database messages can quote stored or submitted values, so
+                // only the SQLSTATE and constraint name are logged; the
+                // database server log keeps the full statement.
+                let (sqlstate, constraint) = match &error {
+                    sqlx::Error::Database(db) => (
+                        db.code().map(|code| code.into_owned()),
+                        db.constraint().map(str::to_owned),
+                    ),
+                    _ => (None, None),
+                };
+                tracing::error!(
+                    kind = database_error_kind(&error),
+                    sqlstate = sqlstate.as_deref().unwrap_or(""),
+                    constraint = constraint.as_deref().unwrap_or(""),
+                    "database error"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    vec![OperationIssue::error("exception", "internal server error")],
+                )
+            }
+            AppError::Internal(message) => {
+                tracing::error!(message = %message, "internal error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    vec![OperationIssue::error("exception", "internal server error")],
+                )
+            }
         };
 
         let body = OperationOutcomeBody {

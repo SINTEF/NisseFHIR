@@ -68,6 +68,10 @@ pub fn routes() -> Router<AppState> {
             "/fhir/{resource_type}/{id}/_history",
             get(read_resource_history),
         )
+        .route(
+            "/fhir/{resource_type}/{id}/_history/{version_id}",
+            get(vread_resource),
+        )
 }
 
 /// Read a generated server audit record. Client-authored AuditEvent rows in
@@ -469,7 +473,7 @@ pub async fn create_resource(
                 );
                 response_headers.insert(
                     "Last-Modified",
-                    HeaderValue::from_str(&existing.last_updated.to_rfc3339()).map_err(|e| {
+                    HeaderValue::from_str(&http_date(&existing.last_updated)).map_err(|e| {
                         AppError::Internal(format!("invalid Last-Modified header: {e}"))
                     })?,
                 );
@@ -492,7 +496,7 @@ pub async fn create_resource(
                 );
                 response_headers.insert(
                     "Last-Modified",
-                    HeaderValue::from_str(&stored.last_updated.to_rfc3339()).map_err(|e| {
+                    HeaderValue::from_str(&http_date(&stored.last_updated)).map_err(|e| {
                         AppError::Internal(format!("invalid Last-Modified header: {e}"))
                     })?,
                 );
@@ -529,7 +533,7 @@ pub async fn create_resource(
     );
     response_headers.insert(
         "Last-Modified",
-        HeaderValue::from_str(&stored.last_updated.to_rfc3339())
+        HeaderValue::from_str(&http_date(&stored.last_updated))
             .map_err(|e| AppError::Internal(format!("invalid Last-Modified header: {e}")))?,
     );
     response_headers.insert(
@@ -567,7 +571,19 @@ pub async fn read_resource(
         .read(&access.tenant_id, &resource_type, &id)
         .await?;
 
-    let resource = found.ok_or(AppError::NotFound)?;
+    let Some(resource) = found else {
+        return Err(
+            if state
+                .store
+                .is_deleted(&access.tenant_id, &resource_type, &id)
+                .await?
+            {
+                AppError::Gone
+            } else {
+                AppError::NotFound
+            },
+        );
+    };
 
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -577,11 +593,57 @@ pub async fn read_resource(
     );
     response_headers.insert(
         "Last-Modified",
-        HeaderValue::from_str(&resource.last_updated.to_rfc3339())
+        HeaderValue::from_str(&http_date(&resource.last_updated))
             .map_err(|e| AppError::Internal(format!("invalid Last-Modified header: {e}")))?,
     );
 
     Ok((StatusCode::OK, response_headers, Json(resource.resource)).into_response())
+}
+
+#[utoipa::path(get, path = "/fhir/{resource_type}/{id}/_history/{version_id}",
+    params(("resource_type" = String, Path, description = "FHIR resource type"), ("id" = String, Path, description = "Resource ID"), ("version_id" = String, Path, description = "Version ID")),
+    responses((status = 200, description = "Resource version found"), (status = 401, description = "Missing or invalid bearer token"), (status = 403, description = "Forbidden"), (status = 404, description = "Not found"), (status = 410, description = "This version is a deletion")),
+    security(("bearer_auth" = [])))]
+pub async fn vread_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((resource_type, id, version_id)): Path<(String, String, String)>,
+) -> Result<Response, AppError> {
+    let access = extract_access_context(&headers, &state.auth)?;
+    validate_path_resource_type(&resource_type)?;
+    validate_fhir_id(&id)?;
+    if !access.can_read || !access.can_access_resource_type(&resource_type) {
+        return Err(AppError::Forbidden);
+    }
+    // Version ids are positive integers; anything else names no version.
+    let version_id = version_id
+        .parse::<i64>()
+        .ok()
+        .filter(|version| *version > 0)
+        .ok_or(AppError::NotFound)?;
+
+    let version = state
+        .store
+        .read_version(&access.tenant_id, &resource_type, &id, version_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if version.deleted {
+        return Err(AppError::Gone);
+    }
+
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        "ETag",
+        HeaderValue::from_str(&format!("W/\"{}\"", version.version_id))
+            .map_err(|e| AppError::Internal(format!("invalid ETag header: {e}")))?,
+    );
+    response_headers.insert(
+        "Last-Modified",
+        HeaderValue::from_str(&http_date(&version.last_updated))
+            .map_err(|e| AppError::Internal(format!("invalid Last-Modified header: {e}")))?,
+    );
+
+    Ok((StatusCode::OK, response_headers, Json(version.resource)).into_response())
 }
 
 #[utoipa::path(get, path = "/fhir/{resource_type}/{id}/_history",
@@ -717,7 +779,7 @@ pub async fn update_resource(
     );
     response_headers.insert(
         "Last-Modified",
-        HeaderValue::from_str(&stored.last_updated.to_rfc3339())
+        HeaderValue::from_str(&http_date(&stored.last_updated))
             .map_err(|e| AppError::Internal(format!("invalid Last-Modified header: {e}")))?,
     );
     response_headers.insert(
@@ -821,85 +883,78 @@ pub async fn patch_resource(
     let patch_ops: json_patch::Patch = serde_json::from_value(patch_body)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON Patch document: {e}")))?;
 
-    let found = state
-        .store
-        .read(&access.tenant_id, &resource_type, &id)
-        .await?;
-
-    let existing = found.ok_or(AppError::NotFound)?;
-    if let Some(expected_version) = expected_version
-        && existing.version_id != expected_version
-    {
-        return Err(AppError::PreconditionFailed(format!(
-            "If-Match version mismatch: current version is {}",
-            existing.version_id
-        )));
-    }
-    let mut resource = existing.resource;
-
-    apply_json_patch(&mut resource, &patch_ops)
-        .map_err(|e| AppError::BadRequest(format!("JSON Patch failed: {e}")))?;
-
-    // Ensure resourceType and id are not altered by the patch
-    if resource.get("resourceType").and_then(Value::as_str) != Some(&resource_type) {
-        return Err(AppError::BadRequest(
-            "patch must not change resourceType".to_owned(),
-        ));
-    }
-    if resource.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-        return Err(AppError::BadRequest(
-            "patch must not change resource id".to_owned(),
-        ));
-    }
-
-    state
-        .validator
-        .validate_resource(&resource_type, &resource)?;
-
-    let updated = match expected_version {
-        Some(version) => {
-            state
-                .store
-                .update_if_version_matches_with_audit(
-                    &access.tenant_id,
-                    &resource_type,
-                    &id,
-                    version,
-                    resource,
-                    &audit,
-                )
-                .await?
+    // The patch is applied to the version that was read and written back
+    // only if that version is still current, so a concurrent writer can never
+    // be silently overwritten. Without If-Match, a lost race re-reads and
+    // re-applies the patch; with If-Match, the client's version is final.
+    let mut attempts = 0;
+    let stored = loop {
+        attempts += 1;
+        let existing = state
+            .store
+            .read(&access.tenant_id, &resource_type, &id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if let Some(expected_version) = expected_version
+            && existing.version_id != expected_version
+        {
+            return Err(AppError::PreconditionFailed(format!(
+                "If-Match version mismatch: current version is {}",
+                existing.version_id
+            )));
         }
-        None => {
-            state
-                .store
-                .update_existing_with_audit(
-                    &access.tenant_id,
-                    &resource_type,
-                    &id,
-                    resource,
-                    &audit,
-                )
-                .await?
-        }
-    };
+        let mut resource = existing.resource;
 
-    let stored = match updated {
-        Some(stored) => stored,
-        None => {
+        apply_json_patch(&mut resource, &patch_ops)
+            .map_err(|e| AppError::BadRequest(format!("JSON Patch failed: {e}")))?;
+
+        // Ensure resourceType and id are not altered by the patch
+        if resource.get("resourceType").and_then(Value::as_str) != Some(&resource_type) {
+            return Err(AppError::BadRequest(
+                "patch must not change resourceType".to_owned(),
+            ));
+        }
+        if resource.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+            return Err(AppError::BadRequest(
+                "patch must not change resource id".to_owned(),
+            ));
+        }
+
+        state
+            .validator
+            .validate_resource(&resource_type, &resource)?;
+
+        let updated = state
+            .store
+            .update_if_version_matches_with_audit(
+                &access.tenant_id,
+                &resource_type,
+                &id,
+                existing.version_id,
+                resource,
+                &audit,
+            )
+            .await?;
+        if let Some(stored) = updated {
+            break stored;
+        }
+        if expected_version.is_some() || attempts >= MAX_PATCH_ATTEMPTS {
             let current = state
                 .store
                 .read(&access.tenant_id, &resource_type, &id)
                 .await?;
-            match current {
-                None => return Err(AppError::NotFound),
-                Some(current) => {
-                    return Err(AppError::PreconditionFailed(format!(
+            return match current {
+                None => Err(AppError::NotFound),
+                Some(current) if expected_version.is_some() => {
+                    Err(AppError::PreconditionFailed(format!(
                         "If-Match version mismatch: current version is {}",
                         current.version_id
-                    )));
+                    )))
                 }
-            }
+                Some(_) => Err(AppError::Conflict(
+                    "the resource is being modified concurrently; retry the patch".to_owned(),
+                )),
+            };
         }
     };
 
@@ -911,7 +966,7 @@ pub async fn patch_resource(
     );
     response_headers.insert(
         "Last-Modified",
-        HeaderValue::from_str(&stored.last_updated.to_rfc3339())
+        HeaderValue::from_str(&http_date(&stored.last_updated))
             .map_err(|e| AppError::Internal(format!("invalid Last-Modified header: {e}")))?,
     );
 
@@ -919,6 +974,17 @@ pub async fn patch_resource(
         (StatusCode::OK, response_headers, Json(stored.resource)).into_response(),
     ))
 }
+
+/// An HTTP-date (RFC 9110 IMF-fixdate) for `Last-Modified`, e.g.
+/// `Wed, 02 Dec 2026 12:31:48 GMT`. The resource's `meta.lastUpdated` keeps
+/// the full-precision FHIR instant.
+pub(crate) fn http_date(instant: &chrono::DateTime<chrono::Utc>) -> String {
+    instant.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// How many times a PATCH without If-Match re-applies itself after losing a
+/// race with a concurrent writer before answering `409 Conflict`.
+const MAX_PATCH_ATTEMPTS: u32 = 8;
 
 fn atomic_audit_response(mut response: Response) -> Response {
     response.extensions_mut().insert(AtomicAuditRecorded);

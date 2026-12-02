@@ -7,6 +7,9 @@
   {{- if not .Values.config.jwksUrl -}}
     {{- fail "config.jwksUrl is required when config.jwtMode is \"jwks\"" -}}
   {{- end -}}
+  {{- if not .Values.config.jwtAudience -}}
+    {{- fail "config.jwtAudience is required when config.jwtMode is \"jwks\": set it to the audience your identity provider puts in tokens for this server" -}}
+  {{- end -}}
 {{- end -}}
 {{- if eq $mode "static" -}}
   {{- $secret := .Values.config.jwtSecret -}}

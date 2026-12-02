@@ -463,6 +463,62 @@ impl PgStore {
         }))
     }
 
+    /// Read one version of a resource from its history (`vread`), including a
+    /// deletion tombstone, which the caller answers with `410 Gone`.
+    pub async fn read_version(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        id: &str,
+        version_id: i64,
+    ) -> Result<Option<HistoricalResource>, AppError> {
+        let row = sqlx::query(
+            r#"
+            SELECT last_updated, deleted, resource
+            FROM fhir_resource_history
+            WHERE tenant_id = $1 AND resource_type = $2 AND id = $3 AND version_id = $4
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(resource_type)
+        .bind(id)
+        .bind(version_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| HistoricalResource {
+            id: id.to_owned(),
+            version_id,
+            last_updated: row.get("last_updated"),
+            deleted: row.get("deleted"),
+            resource: row.get("resource"),
+        }))
+    }
+
+    /// Whether the latest version of a resource is a deletion tombstone, so
+    /// a read of a deleted resource answers `410 Gone` rather than `404`.
+    pub async fn is_deleted(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        id: &str,
+    ) -> Result<bool, AppError> {
+        let deleted: Option<bool> = sqlx::query_scalar(
+            r#"
+            SELECT deleted
+            FROM fhir_resource_history
+            WHERE tenant_id = $1 AND resource_type = $2 AND id = $3
+            ORDER BY version_id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(resource_type)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(deleted.unwrap_or(false))
+    }
+
     /// Keys of a heterogeneous extraction, without resource bodies, for the
     /// date-filtered `$everything` path. Current primary (compartment) rows
     /// carry a small projection of their care-date elements instead of the
@@ -1450,7 +1506,7 @@ impl PgStore {
                 INSERT INTO fhir_resources (
                     tenant_id, resource_type, id, version_id, resource
                 )
-                SELECT $1, $2, $3, 1, $4
+                SELECT $1, $2, $3, 1, fhir_with_meta($4, 1, now())
                 WHERE NOT EXISTS (
                     SELECT 1
                     FROM fhir_resource_history
@@ -1530,11 +1586,12 @@ impl PgStore {
             ),
             upserted AS (
                 INSERT INTO fhir_resources (tenant_id, resource_type, id, version_id, resource)
-                SELECT $1, $2, $3, next_version.version_id, $4
+                SELECT $1, $2, $3, next_version.version_id,
+                       fhir_with_meta($4, next_version.version_id, now())
                 FROM next_version
                 ON CONFLICT (resource_type, tenant_id, id)
                 DO UPDATE SET
-                    resource = EXCLUDED.resource,
+                    resource = fhir_with_meta(EXCLUDED.resource, fhir_resources.version_id + 1, now()),
                     version_id = fhir_resources.version_id + 1,
                     last_updated = now()
                 RETURNING version_id, last_updated, resource
@@ -1617,7 +1674,7 @@ impl PgStore {
         let updated = sqlx::query(
             r#"
             UPDATE fhir_resources
-            SET resource = $4,
+            SET resource = fhir_with_meta($4, version_id + 1, now()),
                 version_id = version_id + 1,
                 last_updated = now()
             WHERE tenant_id = $1 AND resource_type = $2 AND id = $3
@@ -1688,7 +1745,7 @@ impl PgStore {
         let updated = sqlx::query(
             r#"
             UPDATE fhir_resources
-            SET resource = $4,
+            SET resource = fhir_with_meta($4, version_id + 1, now()),
                 version_id = version_id + 1,
                 last_updated = now()
             WHERE tenant_id = $1

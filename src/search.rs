@@ -299,6 +299,10 @@ pub(crate) fn parse_search_params(
                     link_only_params.push((key, value));
                 }
             }
+            "_format" | "_pretty" => {
+                validate_format_parameter(&key, &value)?;
+                link_only_params.push((key, value));
+            }
             "_total" => {
                 // A hint (FHIR search `_total`): `none` skips counting;
                 // `estimate` is answered with the exact count.
@@ -318,9 +322,13 @@ pub(crate) fn parse_search_params(
             param_code => {
                 let (param_code, modifier) = parse_search_parameter_name(param_code)?;
                 // Look up the parameter in the registry
-                if let Some(param) = (param_code == "_id")
-                    .then_some(&search_params::RESOURCE_ID_SEARCH_PARAM)
-                    .or_else(|| supported_params.iter().find(|p| p.code == param_code))
+                let common_param = match param_code {
+                    "_id" => Some(&search_params::RESOURCE_ID_SEARCH_PARAM),
+                    "_lastUpdated" => Some(&search_params::RESOURCE_LAST_UPDATED_SEARCH_PARAM),
+                    _ => None,
+                };
+                if let Some(param) =
+                    common_param.or_else(|| supported_params.iter().find(|p| p.code == param_code))
                 {
                     if modifier.is_some()
                         && param.param_type != search_params::SearchParamType::String
@@ -454,6 +462,32 @@ fn parse_search_parameter_name(
     Ok((code, Some(modifier)))
 }
 
+/// Validate the general `_format` and `_pretty` parameters. Only JSON is
+/// served, so `_format` must name a JSON representation (anything else is
+/// `406`); `_pretty` is accepted and ignored.
+pub(crate) fn validate_format_parameter(name: &str, value: &str) -> Result<(), AppError> {
+    match name {
+        "_format" => {
+            let media_type = value.split(';').next().unwrap_or("").trim();
+            if matches!(
+                media_type,
+                "json" | "application/json" | "application/fhir+json"
+            ) {
+                Ok(())
+            } else {
+                Err(AppError::NotAcceptable(format!(
+                    "_format '{value}' is not supported; this server only serves JSON"
+                )))
+            }
+        }
+        "_pretty" if matches!(value, "true" | "false") => Ok(()),
+        "_pretty" => Err(AppError::BadRequest(
+            "_pretty must be 'true' or 'false'".to_owned(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn validate_identifier_value(value: &str) -> Result<(), AppError> {
     if value.is_empty() {
         return Err(AppError::BadRequest(
@@ -461,11 +495,14 @@ fn validate_identifier_value(value: &str) -> Result<(), AppError> {
         ));
     }
     let components = split_fhir_delimiter(value, '|').map_err(AppError::BadRequest)?;
+    // `system|` (any value in the system) is valid; `|value` (no system) is
+    // not supported for identifiers, and `|` alone matches nothing.
     if components.len() > 2
-        || (components.len() == 2 && (components[0].is_empty() || components[1].is_empty()))
+        || (components.len() == 2 && components[0].is_empty())
+        || components.iter().all(String::is_empty)
     {
         return Err(AppError::BadRequest(
-            "identifier must be 'value' or 'system|value'".to_owned(),
+            "identifier must be 'value', 'system|value' or 'system|'".to_owned(),
         ));
     }
     Ok(())
@@ -669,6 +706,7 @@ pub(crate) fn parse_history_params(
                 }
                 after_version_id = Some(parsed);
             }
+            "_format" | "_pretty" => validate_format_parameter(&key, &value)?,
             "_offset" => {
                 return Err(AppError::BadRequest(
                     "_offset is no longer supported; use _after_id cursor pagination".to_owned(),
@@ -1129,7 +1167,11 @@ mod tests {
         validate_identifier_value("").unwrap_err();
         validate_identifier_value("|").unwrap_err();
         validate_identifier_value("|12345").unwrap_err();
-        validate_identifier_value("urn:test|").unwrap_err();
+    }
+
+    #[test]
+    fn validate_identifier_value_accepts_system_only() {
+        validate_identifier_value("urn:test|").unwrap();
     }
 
     #[test]
