@@ -239,12 +239,14 @@ fn load_static_auth(issuer: Option<&str>, audience: Option<&str>) -> Result<Auth
             }))
         }
         Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
+            require_audience(audience, "an RSA public key")?;
             let pem = load_public_key_pem()?;
             Ok(AuthConfig::Static(StaticKeyConfig::from_rsa_pem(
                 &pem, validation,
             )?))
         }
         Algorithm::ES256 | Algorithm::ES384 => {
+            require_audience(audience, "an EC public key")?;
             let pem = load_public_key_pem()?;
             Ok(AuthConfig::Static(StaticKeyConfig::from_ec_pem(
                 &pem, validation,
@@ -266,6 +268,7 @@ pub const MIN_JWKS_REFRESH_SECS: u64 = 60;
 fn load_jwks_auth(issuer: Option<String>, audience: Option<String>) -> Result<AuthConfig> {
     let jwks_uri =
         env::var("JWT_JWKS_URI").context("JWT_JWKS_URI is required when JWT_MODE=jwks")?;
+    require_audience(audience.as_deref(), "a JWKS provider")?;
 
     url::Url::parse(&jwks_uri)
         .with_context(|| format!("JWT_JWKS_URI '{jwks_uri}' is not a valid URL"))?;
@@ -296,6 +299,21 @@ fn load_jwks_auth(issuer: Option<String>, audience: Option<String>) -> Result<Au
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+
+/// Require `JWT_AUDIENCE` when tokens are verified with a public key. Such a
+/// key usually belongs to an identity provider that signs tokens for many
+/// services; without an audience check, a token minted for any of them (with
+/// a `read` scope) would also open this server. An HMAC secret is private to
+/// this server, so its tokens cannot have been meant for another service.
+fn require_audience(audience: Option<&str>, key_source: &str) -> Result<()> {
+    if audience.is_none() {
+        bail!(
+            "JWT_AUDIENCE is required when tokens are verified with {key_source}: \
+             set it to the audience your identity provider puts in tokens for this server"
+        );
+    }
+    Ok(())
+}
 
 fn validate_hmac_secret(secret: &str) -> Result<()> {
     if secret.len() < 32 {
@@ -461,7 +479,9 @@ mod tests {
 
     /// Helper: run a closure with specific env vars set, then restore them.
     fn with_env_vars<F: FnOnce()>(vars: &[(&str, Option<&str>)], f: F) {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        let _lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut saved: Vec<(&str, Option<String>)> = Vec::new();
         for &(key, val) in vars {
             saved.push((key, env::var(key).ok()));
@@ -870,11 +890,57 @@ mod tests {
     #[test]
     fn load_jwks_mode_missing_uri() {
         with_env_vars(
-            &[("JWT_MODE", Some("jwks")), ("JWT_JWKS_URI", None)],
+            &[
+                ("JWT_AUDIENCE", Some("nissefhir")),
+                ("JWT_MODE", Some("jwks")),
+                ("JWT_JWKS_URI", None),
+            ],
             || {
                 let result = load_auth_config();
                 assert!(result.is_err());
                 assert!(result.unwrap_err().to_string().contains("JWT_JWKS_URI"));
+            },
+        );
+    }
+
+    #[test]
+    fn public_key_verification_requires_an_audience() {
+        for vars in [
+            vec![
+                ("JWT_MODE", Some("jwks")),
+                ("JWT_JWKS_URI", Some("https://example.com/jwks.json")),
+                ("JWT_AUDIENCE", None),
+            ],
+            vec![
+                ("JWT_MODE", Some("static")),
+                ("JWT_ALGORITHM", Some("RS256")),
+                ("JWT_AUDIENCE", None),
+            ],
+            vec![
+                ("JWT_MODE", Some("static")),
+                ("JWT_ALGORITHM", Some("ES256")),
+                ("JWT_AUDIENCE", Some("")),
+            ],
+        ] {
+            with_env_vars(&vars, || {
+                let error = load_auth_config().expect_err("an audience is required");
+                assert!(error.to_string().contains("JWT_AUDIENCE is required"));
+            });
+        }
+    }
+
+    #[test]
+    fn hmac_verification_does_not_require_an_audience() {
+        with_env_vars(
+            &[
+                ("JWT_MODE", Some("static")),
+                ("JWT_ALGORITHM", Some("HS256")),
+                ("JWT_SECRET", Some("0123456789abcdef0123456789abcdef")),
+                ("JWT_SECRET_FILE", None),
+                ("JWT_AUDIENCE", None),
+            ],
+            || {
+                load_auth_config().expect("HMAC needs no audience");
             },
         );
     }
@@ -886,7 +952,7 @@ mod tests {
                 ("JWT_MODE", Some("jwks")),
                 ("JWT_JWKS_URI", Some("not a url")),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let result = load_auth_config();
@@ -904,7 +970,7 @@ mod tests {
                 ("JWT_JWKS_URI", Some("https://example.com/jwks.json")),
                 ("JWT_JWKS_REFRESH_SECS", Some("0")),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let result = load_auth_config();
@@ -927,7 +993,7 @@ mod tests {
                 ("JWT_JWKS_URI", Some("https://example.com/jwks.json")),
                 ("JWT_JWKS_REFRESH_SECS", Some("10")),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let result = load_auth_config();
@@ -950,7 +1016,7 @@ mod tests {
                 ("JWT_JWKS_URI", Some("https://example.com/jwks.json")),
                 ("JWT_JWKS_REFRESH_SECS", Some("abc")),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let result = load_auth_config();
@@ -976,7 +1042,7 @@ mod tests {
                 ("JWT_JWKS_URI", Some("https://example.com/jwks.json")),
                 ("JWT_JWKS_REFRESH_SECS", Some("60")),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let auth = load_auth_config().unwrap();
@@ -992,6 +1058,7 @@ mod tests {
     fn load_static_rsa_missing_key() {
         with_env_vars(
             &[
+                ("JWT_AUDIENCE", Some("nissefhir")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("RS256")),
                 ("JWT_SECRET", None),
@@ -1011,6 +1078,7 @@ mod tests {
     fn load_static_ec_missing_key() {
         with_env_vars(
             &[
+                ("JWT_AUDIENCE", Some("nissefhir")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("ES256")),
                 ("JWT_SECRET", None),
@@ -1043,7 +1111,7 @@ mod tests {
                 ("JWT_PUBLIC_KEY_PEM", Some(TEST_RSA_PUB_PEM)),
                 ("JWT_PUBLIC_KEY_PATH", None),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let auth = load_auth_config().unwrap();
@@ -1063,7 +1131,7 @@ mod tests {
                 ("JWT_PUBLIC_KEY_PEM", Some(TEST_EC_PUB_PEM)),
                 ("JWT_PUBLIC_KEY_PATH", None),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let auth = load_auth_config().unwrap();
@@ -1521,7 +1589,7 @@ mod tests {
                     Some("https://example.com/.well-known/jwks.json"),
                 ),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", None),
+                ("JWT_AUDIENCE", Some("nissefhir")),
             ],
             || {
                 let auth = load_auth_config().unwrap();

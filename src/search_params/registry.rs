@@ -87,6 +87,13 @@ pub static RESOURCE_ID_SEARCH_PARAM: SearchParam = SearchParam {
     path: JsonPath::ResourceId,
 };
 
+/// `_lastUpdated`, matched on the server-stamped `meta.lastUpdated`.
+pub static RESOURCE_LAST_UPDATED_SEARCH_PARAM: SearchParam = SearchParam {
+    code: "_lastUpdated",
+    param_type: SearchParamType::Date,
+    path: JsonPath::Field(&["meta", "lastUpdated"]),
+};
+
 /// Look up the search parameters defined for a given resource type.
 ///
 /// Returns an empty slice for unknown resource types or those without

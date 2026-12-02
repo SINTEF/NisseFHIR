@@ -351,7 +351,7 @@ async fn transaction_with_delete_removes_resource() {
 
     // Verify deleted
     let (s, _) = send_request(app, get_resource_with_token("Patient", &id, &token)).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(s, StatusCode::GONE);
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn transaction_delete_with_matching_if_match_succeeds() {
     assert_eq!(body["entry"][0]["response"]["status"], "204 No Content");
 
     let (s, _) = send_request(app, get_resource_with_token("Patient", &id, &token)).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(s, StatusCode::GONE);
 }
 
 #[tokio::test]
@@ -1061,7 +1061,7 @@ async fn transaction_mixed_operations() {
         get_resource_with_token("Patient", &delete_id, &token),
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(s, StatusCode::GONE);
 
     let (s, _) = send_request(
         app,
@@ -1258,7 +1258,7 @@ async fn batch_returns_403_for_forbidden_entries_and_continues() {
         get_resource_with_token("Patient", patient_id, &full_token),
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(s, StatusCode::GONE);
 }
 
 #[tokio::test]

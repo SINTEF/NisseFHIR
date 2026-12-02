@@ -103,9 +103,14 @@ expect_render_ok "README: explicit secret value" \
     --set config.jwtMode=static \
     --set config.jwtSecret.create=true \
     --set-string config.jwtSecret.value=0123456789abcdef
-expect_render_ok "README: jwks mode" \
+expect_render_fail "invalid: jwtMode=jwks without jwtAudience" \
     --set config.jwtMode=jwks \
     --set config.jwksUrl=https://issuer.example.com/.well-known/jwks.json
+
+expect_render_ok "README: jwks mode" \
+    --set config.jwtMode=jwks \
+    --set config.jwksUrl=https://issuer.example.com/.well-known/jwks.json \
+    --set config.jwtAudience=nissefhir
 expect_render_ok "README: external database via url" \
     --set cnpg.enabled=false \
     --set cnpg.externalDatabase.url=postgres://user:password@host:5432/fhir

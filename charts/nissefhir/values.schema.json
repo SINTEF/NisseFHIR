@@ -19,6 +19,12 @@
         "jwksUrl": {
           "type": "string"
         },
+        "jwtAudience": {
+          "type": "string"
+        },
+        "jwtIssuer": {
+          "type": "string"
+        },
         "jwtSecret": {
           "type": "object",
           "properties": {

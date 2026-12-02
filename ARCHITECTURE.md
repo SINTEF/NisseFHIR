@@ -19,7 +19,7 @@ Lightweight FHIR 6.0 server implementation in Rust.
   - `POST /fhir/{type}` (create, with optional `If-None-Exist`)
   - `GET /fhir/{type}` (search, with `_count`, `_sort` and cursor paging)
   - `GET`, `PUT`, `PATCH` (JSON Patch) and `DELETE /fhir/{type}/{id}` (with optional `If-Match`)
-  - `GET /fhir/{type}/{id}/_history`
+  - `GET /fhir/{type}/{id}/_history` and `GET /fhir/{type}/{id}/_history/{vid}` (vread)
   - `GET`/`POST /fhir/Patient/{id}/$everything` and `/fhir/Group/{id}/$everything`
   - `GET /fhir/AuditEvent` and `GET /fhir/AuditEvent/{id}` (server-generated audit trail, `auditlog` scope, read-only)
   - `GET /metrics` on the separate telemetry listener when metrics are enabled
@@ -55,7 +55,7 @@ Verify tokens against a single static key — either HMAC or an asymmetric PEM.
 | `JWT_SECRET` | Required for HMAC algorithms; minimum 32 chars |
 | `JWT_PUBLIC_KEY_PEM` or `JWT_PUBLIC_KEY_PATH` | Required for RSA/ECDSA algorithms |
 | `JWT_ISSUER` | Optional — validate the `iss` claim |
-| `JWT_AUDIENCE` | Optional — validate the `aud` claim |
+| `JWT_AUDIENCE` | Validate the `aud` claim. Optional for HMAC; required for RSA/ECDSA |
 
 For production, prefer asymmetric verification (`RS256`/`ES256`) with a mounted public key.
 
@@ -68,7 +68,7 @@ Fetch signing keys from an OpenID Connect / OAuth2 JWKS endpoint. Keys are loade
 | `JWT_JWKS_URI` | Required — URL to the provider's `/.well-known/jwks.json` |
 | `JWT_JWKS_REFRESH_SECS` | Background refresh interval (default: `300`); must be at least `60` |
 | `JWT_ISSUER` | Optional — validate the `iss` claim |
-| `JWT_AUDIENCE` | Optional — validate the `aud` claim |
+| `JWT_AUDIENCE` | Required — validate the `aud` claim |
 
 The server decodes each token's `kid` header to find the matching key in the JWKS set. Tokens without a `kid` are rejected.
 
@@ -96,22 +96,28 @@ the statement is retrieved from `[FHIR_BASE_URL]/metadata`.
 
 Tenant handling is explicit:
 
-- the server requires either a `tenant` claim or a `sub` claim
-- if both are present, `tenant` takes precedence over `sub`
+- the server always requires a `sub` claim (the authenticated subject, recorded in the audit trail)
+- an optional `tenant` claim selects the tenant; without it, `sub` is the tenant
 - there is no default tenant on the server side
 
-Issuer and audience validation are opt-in:
+Issuer and audience validation:
 
-- set `JWT_ISSUER` to require a matching `iss` claim
-- set `JWT_AUDIENCE` to require a matching `aud` claim
-- if these variables are unset, those claims are not validated
+- `JWT_AUDIENCE` requires a matching `aud` claim. It is mandatory when tokens
+  are verified with a public key (`JWT_MODE=jwks`, or `static` with an RSA or
+  ECDSA key), and the server refuses to start without it. Such keys belong to
+  an identity provider that signs tokens for many services; without the
+  audience check, a token issued for any of them, with a `read` scope, would
+  open this server too. An HMAC secret is private to this server, so the
+  check is optional there.
+- `JWT_ISSUER` requires a matching `iss` claim. It is optional: with JWKS, the
+  key set already pins tokens to one provider.
 
 ### Getting a token for local development
 
 For local testing with static HMAC mode, start the server as shown above and then generate a compatible JWT:
 
 ```bash
-python3 scripts/generate_static_jwt.py \\
+python3 scripts/generate_static_jwt.py \
   --tenant my-tenant \
   --scope 'read write'
 ```
@@ -146,7 +152,7 @@ Swagger UI cannot mint a token for you. You must obtain a valid JWT from the con
 
 Whichever mode you use, the token must satisfy this server's authorization checks:
 
-- include either `tenant` or `sub`
+- include `sub`, and optionally `tenant`
 - include `scope` with `read`, `write`, or both depending on the operation
 - optionally include `resource_types` to restrict access to specific FHIR resource types
 
@@ -200,7 +206,12 @@ What it does:
 
 ## Notes
 
-- The CapabilityStatement advertises the create, read, history-instance, update, patch, delete and search-type interactions, plus the `$everything` operations.
+- The CapabilityStatement advertises the create, read, vread, history-instance, update, patch, delete and search-type interactions, plus the `$everything` operations.
+- `meta.versionId` and `meta.lastUpdated` are server-owned: every write stamps them from the stored version and timestamp, replacing any values the client sent (other `meta` elements such as `tag` and `profile` are kept). `Last-Modified` carries the same instant as an HTTP-date.
+- Reading a deleted resource, or a version that is a deletion, answers `410 Gone`; an unknown resource or version answers `404`.
+- Every search accepts `_lastUpdated` (date prefixes on `meta.lastUpdated`), `_format` (JSON media types only; anything else is `406`) and `_pretty` (ignored).
+- Reference search accepts `[id]`, `[type]/[id]` and `[type]/[id]/_history/[vid]`, matched against the reference index, so absolute references to this server match too. Other absolute URLs are matched literally. Token search accepts `[code]`, `[system]|[code]` and `[system]|`.
+- `PATCH` writes back only the version it patched. Without `If-Match`, a patch that loses a race with a concurrent write re-reads and re-applies itself (up to 8 times, then `409 Conflict`); with `If-Match`, a stale version is `412`.
 - Collection search uses cursor pagination ordered by resource id by default. Clients request the first page with `_count` and follow the returned `next` link using `_after_id`. Clients can request a different order with `_sort`; see [Sorted search (`_sort`)](#sorted-search-_sort) below.
 - `Bundle.total` costs a second query that counts every match. Clients that do not use it should send the standard `_total=none`: the count is skipped and `total` is omitted. `_total=estimate` and `_total=accurate`, like omitting the parameter, return the exact count. `_total` is kept in paging links.
 - HTTP response compression is enabled through `tower-http` content negotiation. Clients can request compressed FHIR responses with standard `Accept-Encoding` values such as `gzip`, `br`, or `deflate`.

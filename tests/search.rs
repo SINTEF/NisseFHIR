@@ -797,7 +797,7 @@ async fn search_rejects_malformed_identifier_filter() {
     let app = build_test_app_auth_required(pool);
     let (status, body) = send_request(
         app,
-        search_resource_with_token("Patient", Some("identifier=urn:test|"), &token),
+        search_resource_with_token("Patient", Some("identifier=|12345"), &token),
     )
     .await;
 
