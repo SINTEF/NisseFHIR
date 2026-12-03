@@ -201,17 +201,23 @@ mod tests {
         Arc::new(RwLock::new(JwkSet { keys }))
     }
 
+    /// A usable RSA-4096 key.
     fn dummy_jwk(kid: &str) -> Jwk {
+        let mut jwk: Jwk = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/jwt/rsa-4096-public.jwk.json"
+        )))
+        .unwrap();
+        jwk.common.key_id = Some(kid.to_owned());
+        jwk
+    }
+
+    /// A symmetric key: never usable from a JWKS.
+    fn octet_jwk(kid: &str) -> Jwk {
         Jwk {
             common: CommonParameters {
-                public_key_use: None,
-                key_operations: None,
-                key_algorithm: None,
                 key_id: Some(kid.to_owned()),
-                x509_url: None,
-                x509_chain: None,
-                x509_sha1_fingerprint: None,
-                x509_sha256_fingerprint: None,
+                ..Default::default()
             },
             algorithm: AlgorithmParameters::OctetKey(OctetKeyParameters {
                 key_type: Default::default(),
@@ -393,6 +399,9 @@ mod tests {
         }));
         assert!(!has_usable_key(&JwkSet {
             keys: vec![mismatched_alg_kty_jwk("c")],
+        }));
+        assert!(!has_usable_key(&JwkSet {
+            keys: vec![octet_jwk("d")],
         }));
         assert!(has_usable_key(&JwkSet {
             keys: vec![dummy_jwk("a")],

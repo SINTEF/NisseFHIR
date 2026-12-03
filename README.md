@@ -14,7 +14,7 @@ The human software engineer supervising the development states that NisseFHIR is
 
 ```bash
 # Define a strong JWT secret for local development
-export JWT_SECRET="$(openssl rand -hex 32)"
+export JWT_SECRET="$(openssl rand -hex 64)"
 
 # Start the server and the database
 docker compose up -d

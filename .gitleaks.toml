@@ -1,0 +1,7 @@
+# Extends the default gitleaks rules.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Throwaway RSA keys used only by the test suite (see tests/fixtures/jwt/README.md)"
+paths = ['''^tests/fixtures/jwt/''']

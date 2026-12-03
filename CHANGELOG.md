@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- JWT signature keys follow NSA advisory PP-26-4956 (December 2026), with a stricter floor. RSA keys must be at least 4096 bits: static keys under that size are refused at startup and JWKS keys under it are ignored. `ES256`, `ES384` and EdDSA are no longer supported (`jsonwebtoken` has no `ES512`), and JWKS endpoints can no longer supply symmetric (`oct`) keys. `PS256`, `PS384` and `PS512` are supported. **Breaking:** deployments signing with RSA-2048, ECDSA or EdDSA must rotate to RSA-4096.
+- The default `JWT_ALGORITHM` is `HS512` (was `HS256`), and `JWT_SECRET` must be at least 64 characters (was 32). `scripts/generate_static_jwt.py` follows the same defaults.
 - `JWT_AUDIENCE` is required when tokens are verified with a public key (`JWT_MODE=jwks`, or `static` with RSA/ECDSA); the server refuses to start without it. Without an audience check, any token the identity provider issued for another service, with a `read` scope, was accepted.
 - Schema validation no longer allows memory exhaustion. The validator compiled and cached a full copy of the FHIR schema for every resource type (about 37 MB each), so any token with `write` scope could push the server past 5 GB by posting one resource of each type. A single validator, compiled once and shared by all types, now uses about 58 MB in total.
 - Authorization is fail-closed when a JWT has no `scope` claim. Previously a valid token lacking `scope` was implicitly granted `read write`, giving full data access by default. Missing, empty, or unrecognized scopes now grant no read or write permission.

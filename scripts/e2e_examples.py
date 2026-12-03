@@ -44,8 +44,8 @@ EXAMPLES_SHA256 = "1964653e5c6be0a82b72db0209ac0b95267aee68082e85fbfe58141af643d
 # Resource types the server owns: it records AuditEvents itself and serves
 # them read-only, so client POSTs are rejected with 405 by design.
 SERVER_MANAGED_TYPES = frozenset({"AuditEvent"})
-JWT_SECRET = "e2e-secret-0123456789abcdefghijkl"
-JWT_ALGORITHM = "HS256"
+JWT_SECRET = "e2e-only-secret-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+JWT_ALGORITHM = "HS512"
 HOST = "127.0.0.1"
 SERVER_PORT = 18080
 PUBLIC_FHIR_BASE_URL = f"http://{HOST}:{SERVER_PORT}/fhir"
@@ -223,7 +223,7 @@ def create_jwt(tenant_id: str) -> str:
     encoded_header = base64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     encoded_payload = base64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{encoded_header}.{encoded_payload}".encode("ascii")
-    signature = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    signature = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha512).digest()
     return f"{encoded_header}.{encoded_payload}.{base64url(signature)}"
 
 

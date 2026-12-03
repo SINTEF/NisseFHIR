@@ -32,7 +32,8 @@ static SHARED_VALIDATOR: LazyLock<Arc<FhirSchemaValidator>> =
 static TEST_SCHEMA: LazyLock<String> =
     LazyLock::new(|| format!("fhir_test_{}", Uuid::new_v4().simple()));
 
-pub const TEST_JWT_SECRET: &str = "test-secret-0123456789abcdef012345";
+pub const TEST_JWT_SECRET: &str =
+    "test-secret-0123456789abcdef0123456789abcdef0123456789abcdef0123";
 
 /// Claims for JWT test tokens.
 #[derive(serde::Serialize)]
