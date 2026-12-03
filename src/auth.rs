@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use axum::http::{HeaderMap, header};
 use jsonwebtoken::{
-    Algorithm, DecodingKey, Validation, decode, decode_header,
-    jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet},
+    Algorithm, DecodingKey, DecodingKeyKind, Validation, decode, decode_header,
+    jwk::{AlgorithmParameters, Jwk, JwkSet},
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,22 +46,9 @@ impl AuthConfig {
 
     pub fn from_rsa_pem(algorithm: Algorithm, pem: &str) -> Result<Self> {
         let validation = build_validation(algorithm, None, None);
-        let key = DecodingKey::from_rsa_pem(pem.as_bytes())
-            .context("failed to parse RSA public key PEM")?;
-        Ok(Self::Static(StaticKeyConfig {
-            decoding_key: Arc::new(key),
-            validation: Arc::new(validation),
-        }))
-    }
-
-    pub fn from_ec_pem(algorithm: Algorithm, pem: &str) -> Result<Self> {
-        let validation = build_validation(algorithm, None, None);
-        let key = DecodingKey::from_ec_pem(pem.as_bytes())
-            .context("failed to parse EC public key PEM")?;
-        Ok(Self::Static(StaticKeyConfig {
-            decoding_key: Arc::new(key),
-            validation: Arc::new(validation),
-        }))
+        Ok(Self::Static(StaticKeyConfig::from_rsa_pem(
+            pem, validation,
+        )?))
     }
 }
 
@@ -89,18 +76,17 @@ impl StaticKeyConfig {
         })
     }
 
+    /// Load an RSA public key, rejecting any modulus shorter than
+    /// [`MIN_RSA_MODULUS_BITS`].
     pub fn from_rsa_pem(pem: &str, validation: Validation) -> Result<Self> {
         let key = DecodingKey::from_rsa_pem(pem.as_bytes())
             .context("failed to parse RSA public key PEM")?;
-        Ok(Self {
-            decoding_key: Arc::new(key),
-            validation: Arc::new(validation),
-        })
-    }
-
-    pub fn from_ec_pem(pem: &str, validation: Validation) -> Result<Self> {
-        let key = DecodingKey::from_ec_pem(pem.as_bytes())
-            .context("failed to parse EC public key PEM")?;
+        let bits = rsa_modulus_bits(&key).context("failed to read the RSA public key modulus")?;
+        if bits < MIN_RSA_MODULUS_BITS {
+            anyhow::bail!(
+                "RSA public key is {bits} bits; at least {MIN_RSA_MODULUS_BITS} bits are required"
+            );
+        }
         Ok(Self {
             decoding_key: Arc::new(key),
             validation: Arc::new(validation),
@@ -278,8 +264,10 @@ fn verify_with_jwks(token: &str, cfg: &JwksConfig) -> Result<Claims, AuthFailure
         .map_err(|_| AuthFailure::KeyStoreUnavailable)?;
     let jwk = key_store.find(kid).ok_or(AuthFailure::UnknownKid)?;
 
-    let algorithm = algorithm_for_jwk(jwk).ok_or(AuthFailure::UnknownKid)?;
-    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|_| AuthFailure::UnknownKid)?;
+    // Re-check every key at use time, not only when the set is installed: a
+    // set is accepted when at least one key is usable, so it may also carry
+    // keys that must never verify a token (EC, too-short RSA, …).
+    let (algorithm, decoding_key) = usable_key(jwk).ok_or(AuthFailure::UnknownKid)?;
 
     let mut validation = Validation::new(algorithm);
     validation.validate_exp = true;
@@ -295,65 +283,144 @@ fn verify_with_jwks(token: &str, cfg: &JwksConfig) -> Result<Claims, AuthFailure
         .map(|td| td.claims)
 }
 
+/// Minimum RSA modulus size accepted for JWT verification, for static PEM
+/// keys and JWKS keys alike.
+///
+/// NSA advisory PP-26-4956 (December 2026) treats RSA under 3072 bits and
+/// elliptic curves under P-384 as at risk. NisseFHIR goes further and only
+/// accepts RSA-4096 or larger. Elliptic-curve and EdDSA keys are not accepted
+/// at all: `jsonwebtoken` has no P-521 (`ES512`) support.
+pub const MIN_RSA_MODULUS_BITS: usize = 4096;
+
 /// Derive the JWT algorithm from a JWK's metadata or key type.
+///
+/// Only RSA algorithms are accepted from a JWKS: a JWKS publishes public
+/// keys, so symmetric (`oct`) keys have no place there, and elliptic-curve
+/// and Edwards keys are below the accepted strength (see
+/// [`MIN_RSA_MODULUS_BITS`]).
 fn algorithm_for_jwk(jwk: &Jwk) -> Option<Algorithm> {
-    if let Some(ref key_alg) = jwk.common.key_algorithm {
-        return key_algorithm_to_algorithm(key_alg);
+    if !matches!(jwk.algorithm, AlgorithmParameters::RSA(_)) {
+        return None;
     }
-    match &jwk.algorithm {
-        AlgorithmParameters::RSA(_) => Some(Algorithm::RS256),
-        AlgorithmParameters::EllipticCurve(ec) => match ec.curve {
-            EllipticCurve::P256 => Some(Algorithm::ES256),
-            EllipticCurve::P384 => Some(Algorithm::ES384),
-            _ => None,
-        },
-        AlgorithmParameters::OctetKey(_) => Some(Algorithm::HS256),
-        AlgorithmParameters::OctetKeyPair(_) => Some(Algorithm::EdDSA),
-        _ => None,
+    match jwk.common.key_algorithm {
+        Some(ref key_alg) => key_algorithm_to_algorithm(key_alg),
+        None => Some(Algorithm::RS256),
     }
 }
 
-/// Returns `true` if the JWK can be turned into a usable verification key:
-/// it maps to a supported algorithm, `DecodingKey::from_jwk` decodes it, and
-/// the key and algorithm belong to the same family.
+/// Turn a JWK into an algorithm and verification key, or `None` when it must
+/// not be used: an unsupported or mismatched algorithm, undecodable key
+/// material, or an RSA modulus shorter than [`MIN_RSA_MODULUS_BITS`].
 ///
 /// The family check catches mismatched `alg`/`kty` metadata — for example an
 /// RSA key whose `alg` claims `HS256`. `DecodingKey::from_jwk` derives its
 /// family from the key type while `algorithm_for_jwk` honors the `alg`
 /// metadata, and token verification always fails with `InvalidAlgorithm` when
-/// they disagree, so such a key must not be considered usable.
+/// they disagree.
+fn usable_key(jwk: &Jwk) -> Option<(Algorithm, DecodingKey)> {
+    let algorithm = algorithm_for_jwk(jwk)?;
+    let decoding_key = DecodingKey::from_jwk(jwk).ok()?;
+    if decoding_key.family() != algorithm.family() {
+        return None;
+    }
+    if rsa_modulus_bits(&decoding_key)? < MIN_RSA_MODULUS_BITS {
+        return None;
+    }
+    Some((algorithm, decoding_key))
+}
+
+/// Returns `true` if the JWK can be used for verification (see
+/// [`usable_key`]).
 ///
 /// Used to reject JWKS sets that contain no usable keys before they replace a
 /// working store (or before the server starts), so a non-empty set of
-/// malformed, unsupported, or mismatched keys cannot silently break token
+/// malformed, unsupported, weak or mismatched keys cannot silently break token
 /// verification.
 pub(crate) fn jwk_is_usable(jwk: &Jwk) -> bool {
-    let Some(algorithm) = algorithm_for_jwk(jwk) else {
-        return false;
-    };
-    let Ok(decoding_key) = DecodingKey::from_jwk(jwk) else {
-        return false;
-    };
-    decoding_key.family() == algorithm.family()
+    usable_key(jwk).is_some()
 }
 
+/// Only RSA signature algorithms are accepted; see [`algorithm_for_jwk`].
 fn key_algorithm_to_algorithm(ka: &jsonwebtoken::jwk::KeyAlgorithm) -> Option<Algorithm> {
     use jsonwebtoken::jwk::KeyAlgorithm;
     match ka {
-        KeyAlgorithm::HS256 => Some(Algorithm::HS256),
-        KeyAlgorithm::HS384 => Some(Algorithm::HS384),
-        KeyAlgorithm::HS512 => Some(Algorithm::HS512),
         KeyAlgorithm::RS256 => Some(Algorithm::RS256),
         KeyAlgorithm::RS384 => Some(Algorithm::RS384),
         KeyAlgorithm::RS512 => Some(Algorithm::RS512),
-        KeyAlgorithm::ES256 => Some(Algorithm::ES256),
-        KeyAlgorithm::ES384 => Some(Algorithm::ES384),
         KeyAlgorithm::PS256 => Some(Algorithm::PS256),
         KeyAlgorithm::PS384 => Some(Algorithm::PS384),
         KeyAlgorithm::PS512 => Some(Algorithm::PS512),
-        KeyAlgorithm::EdDSA => Some(Algorithm::EdDSA),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// RSA key size
+// ---------------------------------------------------------------------------
+
+/// Size in bits of an RSA decoding key's modulus, or `None` if the key is not
+/// RSA or its encoding cannot be read.
+///
+/// `jsonwebtoken` keeps a JWK's modulus as raw bytes and a PEM key as a
+/// PKCS#1 `RSAPublicKey` DER structure, so both are handled here.
+pub(crate) fn rsa_modulus_bits(key: &DecodingKey) -> Option<usize> {
+    if key.family() != jsonwebtoken::AlgorithmFamily::Rsa {
+        return None;
+    }
+    let modulus = match key.kind() {
+        DecodingKeyKind::RsaModulusExponent { n, .. } => n.as_slice(),
+        DecodingKeyKind::SecretOrDer(der) => pkcs1_modulus(der)?,
+    };
+    unsigned_bit_len(modulus)
+}
+
+/// Bit length of a big-endian unsigned integer, ignoring leading zero bytes.
+fn unsigned_bit_len(bytes: &[u8]) -> Option<usize> {
+    let start = bytes.iter().position(|&b| b != 0)?;
+    let significant = &bytes[start..];
+    Some(significant.len() * 8 - significant[0].leading_zeros() as usize)
+}
+
+/// Extract the modulus from a DER `RSAPublicKey ::= SEQUENCE { modulus
+/// INTEGER, publicExponent INTEGER }` (RFC 8017, appendix A.1.1).
+fn pkcs1_modulus(der: &[u8]) -> Option<&[u8]> {
+    let (tag, sequence, rest) = der_tlv(der)?;
+    if tag != 0x30 || !rest.is_empty() {
+        return None;
+    }
+    let (tag, modulus, after_modulus) = der_tlv(sequence)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let (tag, _exponent, rest) = der_tlv(after_modulus)?;
+    if tag != 0x02 || !rest.is_empty() {
+        return None;
+    }
+    Some(modulus)
+}
+
+/// Split one DER tag-length-value off `input`: `(tag, value, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, input) = input.split_first()?;
+    let (&first, input) = input.split_first()?;
+    let (len, input) = if first < 0x80 {
+        (usize::from(first), input)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || input.len() < count {
+            return None;
+        }
+        let (len_bytes, input) = input.split_at(count);
+        let len = len_bytes
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+        (len, input)
+    };
+    if input.len() < len {
+        return None;
+    }
+    let (value, rest) = input.split_at(len);
+    Some((tag, value, rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +446,9 @@ pub fn build_validation(
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
-    use jsonwebtoken::{Algorithm, EncodingKey, Header, decode, encode};
+    use jsonwebtoken::{
+        Algorithm, DecodingKey, DecodingKeyKind, EncodingKey, Header, decode, encode,
+    };
 
     use super::{AuthConfig, Claims, extract_access_context};
 
@@ -789,44 +858,59 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn from_ec_pem_invalid_key_returns_error() {
-        let result = AuthConfig::from_ec_pem(Algorithm::ES256, "not-a-valid-pem");
-        assert!(result.is_err());
-    }
+    /// 2048 bits: below [`super::MIN_RSA_MODULUS_BITS`].
+    const TEST_RSA_2048_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u\n+qKhbwKfBstIs+bMY2Zkp18gnTxklLgs0gG+o0561MRpmHAXE5gTa5RiP3InC8gJ\ncLJPQGmNR/Vu36MThEoSjks2Lg2aaGr/sMbmGrUK5cYXWIFiAPxsWfRMUSN7YZFJ\nkdqPsm9Lo1E9jqnukEif+F61VBJ6mIUfpE6YiOvJim2rk+0M20IHXBQ/8v7U5I7r\nXIq6NKPHKxR3n9+niPKtkHQCb3TGpN/M5W7g7XyxAZ3RYMg+hWqcIGXflNiLt5Ei\nQwIDAQAB\n-----END PUBLIC KEY-----";
 
-    const TEST_RSA_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u\n+qKhbwKfBstIs+bMY2Zkp18gnTxklLgs0gG+o0561MRpmHAXE5gTa5RiP3InC8gJ\ncLJPQGmNR/Vu36MThEoSjks2Lg2aaGr/sMbmGrUK5cYXWIFiAPxsWfRMUSN7YZFJ\nkdqPsm9Lo1E9jqnukEif+F61VBJ6mIUfpE6YiOvJim2rk+0M20IHXBQ/8v7U5I7r\nXIq6NKPHKxR3n9+niPKtkHQCb3TGpN/M5W7g7XyxAZ3RYMg+hWqcIGXflNiLt5Ei\nQwIDAQAB\n-----END PUBLIC KEY-----";
-
-    const TEST_EC_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoBGIlAqHWzG7aIgjDzY9a/dcCurC\np0+MjUBT8JKfj9aTLoYMYYS4YDYhzEGf4WC0w3xJP/M888igBJaOGtsk1g==\n-----END PUBLIC KEY-----";
+    const TEST_RSA_4096_PUB_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-4096-public.pem"
+    ));
+    const TEST_RSA_4096_PUB_PKCS1_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-4096-public-pkcs1.pem"
+    ));
+    const TEST_RSA_4096_PRIVATE_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-4096-private.pem"
+    ));
+    const TEST_RSA_4096_JWK: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-4096-public.jwk.json"
+    ));
+    const TEST_RSA_3072_PUB_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-3072-public.pem"
+    ));
 
     #[test]
     fn from_rsa_pem_valid_key_succeeds() {
-        let result = AuthConfig::from_rsa_pem(Algorithm::RS256, TEST_RSA_PUB_PEM);
+        let result = AuthConfig::from_rsa_pem(Algorithm::RS256, TEST_RSA_4096_PUB_PEM);
         assert!(result.is_ok());
         assert!(matches!(result.unwrap(), AuthConfig::Static(_)));
     }
 
     #[test]
-    fn from_ec_pem_valid_key_succeeds() {
-        let result = AuthConfig::from_ec_pem(Algorithm::ES256, TEST_EC_PUB_PEM);
-        assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), AuthConfig::Static(_)));
+    fn from_rsa_pem_accepts_pkcs1_encoding() {
+        assert!(AuthConfig::from_rsa_pem(Algorithm::PS512, TEST_RSA_4096_PUB_PKCS1_PEM).is_ok());
+    }
+
+    #[test]
+    fn from_rsa_pem_rejects_keys_under_4096_bits() {
+        for (pem, bits) in [(TEST_RSA_2048_PUB_PEM, 2048), (TEST_RSA_3072_PUB_PEM, 3072)] {
+            let err = AuthConfig::from_rsa_pem(Algorithm::RS256, pem).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("{bits} bits; at least 4096 bits")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
     fn static_key_config_from_rsa_pem_valid() {
         let result = super::StaticKeyConfig::from_rsa_pem(
-            TEST_RSA_PUB_PEM,
+            TEST_RSA_4096_PUB_PEM,
             super::build_validation(Algorithm::RS256, None, None),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn static_key_config_from_ec_pem_valid() {
-        let result = super::StaticKeyConfig::from_ec_pem(
-            TEST_EC_PUB_PEM,
-            super::build_validation(Algorithm::ES256, None, None),
         );
         assert!(result.is_ok());
     }
@@ -863,15 +947,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn static_key_config_from_ec_pem_invalid() {
-        let result = super::StaticKeyConfig::from_ec_pem(
-            "not-a-pem",
-            super::build_validation(Algorithm::ES256, None, None),
-        );
-        assert!(result.is_err());
-    }
-
     // -----------------------------------------------------------------------
     // algorithm_for_jwk
     // -----------------------------------------------------------------------
@@ -902,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn algorithm_for_jwk_ec_p256() {
+    fn algorithm_for_jwk_rejects_ec_p256() {
         use jsonwebtoken::jwk::{
             AlgorithmParameters, CommonParameters, EllipticCurve, EllipticCurveKeyParameters, Jwk,
         };
@@ -926,11 +1001,11 @@ mod tests {
             }),
         };
 
-        assert_eq!(super::algorithm_for_jwk(&jwk), Some(Algorithm::ES256));
+        assert_eq!(super::algorithm_for_jwk(&jwk), None);
     }
 
     #[test]
-    fn algorithm_for_jwk_ec_p384() {
+    fn algorithm_for_jwk_rejects_ec_p384() {
         use jsonwebtoken::jwk::{
             AlgorithmParameters, CommonParameters, EllipticCurve, EllipticCurveKeyParameters, Jwk,
         };
@@ -954,11 +1029,11 @@ mod tests {
             }),
         };
 
-        assert_eq!(super::algorithm_for_jwk(&jwk), Some(Algorithm::ES384));
+        assert_eq!(super::algorithm_for_jwk(&jwk), None);
     }
 
     #[test]
-    fn algorithm_for_jwk_octet_key() {
+    fn algorithm_for_jwk_rejects_octet_key() {
         use jsonwebtoken::jwk::{AlgorithmParameters, CommonParameters, Jwk, OctetKeyParameters};
 
         let jwk = Jwk {
@@ -978,11 +1053,11 @@ mod tests {
             }),
         };
 
-        assert_eq!(super::algorithm_for_jwk(&jwk), Some(Algorithm::HS256));
+        assert_eq!(super::algorithm_for_jwk(&jwk), None);
     }
 
     #[test]
-    fn algorithm_for_jwk_octet_key_pair() {
+    fn algorithm_for_jwk_rejects_octet_key_pair() {
         use jsonwebtoken::jwk::{
             AlgorithmParameters, CommonParameters, EllipticCurve, Jwk, OctetKeyPairParameters,
         };
@@ -1005,7 +1080,7 @@ mod tests {
             }),
         };
 
-        assert_eq!(super::algorithm_for_jwk(&jwk), Some(Algorithm::EdDSA));
+        assert_eq!(super::algorithm_for_jwk(&jwk), None);
     }
 
     #[test]
@@ -1069,57 +1144,29 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn key_algorithm_to_algorithm_all_known() {
+    fn key_algorithm_to_algorithm_accepts_only_rsa() {
         use jsonwebtoken::jwk::KeyAlgorithm;
 
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::HS256),
-            Some(Algorithm::HS256)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::HS384),
-            Some(Algorithm::HS384)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::HS512),
-            Some(Algorithm::HS512)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::RS256),
-            Some(Algorithm::RS256)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::RS384),
-            Some(Algorithm::RS384)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::RS512),
-            Some(Algorithm::RS512)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::ES256),
-            Some(Algorithm::ES256)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::ES384),
-            Some(Algorithm::ES384)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::PS256),
-            Some(Algorithm::PS256)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::PS384),
-            Some(Algorithm::PS384)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::PS512),
-            Some(Algorithm::PS512)
-        );
-        assert_eq!(
-            super::key_algorithm_to_algorithm(&KeyAlgorithm::EdDSA),
-            Some(Algorithm::EdDSA)
-        );
+        for (ka, alg) in [
+            (KeyAlgorithm::RS256, Algorithm::RS256),
+            (KeyAlgorithm::RS384, Algorithm::RS384),
+            (KeyAlgorithm::RS512, Algorithm::RS512),
+            (KeyAlgorithm::PS256, Algorithm::PS256),
+            (KeyAlgorithm::PS384, Algorithm::PS384),
+            (KeyAlgorithm::PS512, Algorithm::PS512),
+        ] {
+            assert_eq!(super::key_algorithm_to_algorithm(&ka), Some(alg));
+        }
+        for ka in [
+            KeyAlgorithm::HS256,
+            KeyAlgorithm::HS384,
+            KeyAlgorithm::HS512,
+            KeyAlgorithm::ES256,
+            KeyAlgorithm::ES384,
+            KeyAlgorithm::EdDSA,
+        ] {
+            assert_eq!(super::key_algorithm_to_algorithm(&ka), None, "{ka:?}");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1143,60 +1190,49 @@ mod tests {
     // JWKS verification success path
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn jwks_verifies_token_with_matching_kid() {
+    fn rsa_4096_jwk(kid: &str) -> jsonwebtoken::jwk::Jwk {
+        let mut jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(TEST_RSA_4096_JWK).unwrap();
+        jwk.common.key_id = Some(kid.to_owned());
+        jwk
+    }
+
+    fn jwks_config(keys: Vec<jsonwebtoken::jwk::Jwk>, audience: Option<&str>) -> AuthConfig {
         use super::JwksConfig;
-        use jsonwebtoken::jwk::{
-            AlgorithmParameters, CommonParameters, Jwk, JwkSet, OctetKeyParameters,
-        };
+        use jsonwebtoken::jwk::JwkSet;
         use std::sync::{Arc, RwLock};
 
-        // Use base64url-encoded secret for the OctetKey JWK.
-        // "0123456789abcdef0123456789abcdef" base64url => MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
-        let secret_bytes = TEST_SECRET.as_bytes();
-        let b64_secret = base64url_encode(secret_bytes);
-
-        let jwk = Jwk {
-            common: CommonParameters {
-                public_key_use: None,
-                key_operations: None,
-                key_algorithm: None,
-                key_id: Some("test-kid-1".to_owned()),
-                x509_url: None,
-                x509_chain: None,
-                x509_sha1_fingerprint: None,
-                x509_sha256_fingerprint: None,
-            },
-            algorithm: AlgorithmParameters::OctetKey(OctetKeyParameters {
-                key_type: Default::default(),
-                value: b64_secret,
-            }),
-        };
-
-        let jwk_set = JwkSet { keys: vec![jwk] };
-        let cfg = AuthConfig::Jwks(JwksConfig {
-            key_store: Arc::new(RwLock::new(jwk_set)),
+        AuthConfig::Jwks(JwksConfig {
+            key_store: Arc::new(RwLock::new(JwkSet { keys })),
             jwks_uri: "https://example.com/jwks".to_owned(),
             refresh_secs: 300,
-            issuer: None,
-            audience: None,
-        });
+            issuer: audience.map(|_| "https://issuer.example.com".to_owned()),
+            audience: audience.map(str::to_owned),
+        })
+    }
 
-        let mut hdr = Header::new(Algorithm::HS256);
-        hdr.kid = Some("test-kid-1".to_owned());
-
-        let token = encode(
+    fn rsa_4096_token(alg: Algorithm, kid: &str, claims: &serde_json::Value) -> String {
+        let mut hdr = Header::new(alg);
+        hdr.kid = Some(kid.to_owned());
+        encode(
             &hdr,
-            &Claims {
-                sub: Some("jwks-tenant".to_owned()),
-                tenant: None,
-                scope: Some("read write".to_owned()),
-                resource_types: None,
-                exp: Some(4_102_444_800),
-            },
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
+            claims,
+            &EncodingKey::from_rsa_pem(TEST_RSA_4096_PRIVATE_PEM.as_bytes()).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn jwks_verifies_token_with_matching_kid() {
+        let cfg = jwks_config(vec![rsa_4096_jwk("test-kid-1")], None);
+        let token = rsa_4096_token(
+            Algorithm::RS256,
+            "test-kid-1",
+            &serde_json::json!({
+                "sub": "jwks-tenant",
+                "scope": "read write",
+                "exp": 4_102_444_800u64,
+            }),
+        );
 
         let access = extract_access_context(&bearer_headers(&token), &cfg)
             .expect("JWKS verification should succeed");
@@ -1207,44 +1243,12 @@ mod tests {
 
     #[test]
     fn jwks_verifies_with_issuer_and_audience() {
-        use super::JwksConfig;
-        use jsonwebtoken::jwk::{
-            AlgorithmParameters, CommonParameters, Jwk, JwkSet, OctetKeyParameters,
-        };
-        use std::sync::{Arc, RwLock};
-
-        let b64_secret = base64url_encode(TEST_SECRET.as_bytes());
-
-        let jwk = Jwk {
-            common: CommonParameters {
-                public_key_use: None,
-                key_operations: None,
-                key_algorithm: None,
-                key_id: Some("kid-iss-aud".to_owned()),
-                x509_url: None,
-                x509_chain: None,
-                x509_sha1_fingerprint: None,
-                x509_sha256_fingerprint: None,
-            },
-            algorithm: AlgorithmParameters::OctetKey(OctetKeyParameters {
-                key_type: Default::default(),
-                value: b64_secret,
-            }),
-        };
-
-        let cfg = AuthConfig::Jwks(JwksConfig {
-            key_store: Arc::new(RwLock::new(JwkSet { keys: vec![jwk] })),
-            jwks_uri: "https://example.com/jwks".to_owned(),
-            refresh_secs: 300,
-            issuer: Some("https://issuer.example.com".to_owned()),
-            audience: Some("my-audience".to_owned()),
-        });
-
-        let mut hdr = Header::new(Algorithm::HS256);
-        hdr.kid = Some("kid-iss-aud".to_owned());
-
-        let token = encode(
-            &hdr,
+        let mut jwk = rsa_4096_jwk("kid-iss-aud");
+        jwk.common.key_algorithm = Some(jsonwebtoken::jwk::KeyAlgorithm::PS512);
+        let cfg = jwks_config(vec![jwk], Some("my-audience"));
+        let token = rsa_4096_token(
+            Algorithm::PS512,
+            "kid-iss-aud",
             &serde_json::json!({
                 "sub": "jwks-iss-aud-tenant",
                 "scope": "read",
@@ -1252,15 +1256,126 @@ mod tests {
                 "iss": "https://issuer.example.com",
                 "aud": "my-audience",
             }),
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        );
 
         let access = extract_access_context(&bearer_headers(&token), &cfg)
             .expect("JWKS with iss/aud should succeed");
         assert_eq!(access.tenant_id, "jwks-iss-aud-tenant");
         assert!(access.can_read);
         assert!(!access.can_write);
+    }
+
+    /// A symmetric key served by a JWKS endpoint must not verify tokens,
+    /// even when it sits next to a valid RSA key in the same set.
+    #[test]
+    fn jwks_rejects_octet_key() {
+        use jsonwebtoken::jwk::{AlgorithmParameters, CommonParameters, Jwk, OctetKeyParameters};
+
+        let octet = Jwk {
+            common: CommonParameters {
+                key_id: Some("oct".to_owned()),
+                ..Default::default()
+            },
+            algorithm: AlgorithmParameters::OctetKey(OctetKeyParameters {
+                key_type: Default::default(),
+                value: base64url_encode(TEST_SECRET.as_bytes()),
+            }),
+        };
+        let cfg = jwks_config(vec![rsa_4096_jwk("rsa"), octet], None);
+
+        let mut hdr = Header::new(Algorithm::HS256);
+        hdr.kid = Some("oct".to_owned());
+        let token = encode(
+            &hdr,
+            &serde_json::json!({"sub": "t", "scope": "read", "exp": 4_102_444_800u64}),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::authenticate(&bearer_headers(&token), &cfg).unwrap_err(),
+            super::AuthFailure::UnknownKid
+        );
+    }
+
+    /// An RSA-2048 JWK is ignored at verification time, even inside a set
+    /// that also holds a usable key.
+    #[test]
+    fn jwks_rejects_rsa_key_under_4096_bits() {
+        use jsonwebtoken::jwk::{AlgorithmParameters, CommonParameters, Jwk, RSAKeyParameters};
+
+        let weak = DecodingKey::from_rsa_pem(TEST_RSA_2048_PUB_PEM.as_bytes()).unwrap();
+        let DecodingKeyKind::SecretOrDer(der) = weak.kind() else {
+            panic!("PEM keys are stored as DER");
+        };
+        let n = super::pkcs1_modulus(der).unwrap();
+        let weak_jwk = Jwk {
+            common: CommonParameters {
+                key_id: Some("weak".to_owned()),
+                ..Default::default()
+            },
+            algorithm: AlgorithmParameters::RSA(RSAKeyParameters {
+                key_type: Default::default(),
+                n: base64url_encode(n),
+                e: "AQAB".to_owned(),
+            }),
+        };
+        assert!(!super::jwk_is_usable(&weak_jwk));
+        assert!(super::jwk_is_usable(&rsa_4096_jwk("strong")));
+
+        let cfg = jwks_config(vec![rsa_4096_jwk("strong"), weak_jwk], None);
+        // The signature is irrelevant: the key is refused before verifying.
+        let token = rsa_4096_token(
+            Algorithm::RS256,
+            "weak",
+            &serde_json::json!({"sub": "t", "exp": 4_102_444_800u64}),
+        );
+        assert_eq!(
+            super::authenticate(&bearer_headers(&token), &cfg).unwrap_err(),
+            super::AuthFailure::UnknownKid
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // RSA modulus size
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rsa_modulus_bits_reads_pem_and_jwk_keys() {
+        let bits = |pem: &str| {
+            super::rsa_modulus_bits(&DecodingKey::from_rsa_pem(pem.as_bytes()).unwrap())
+        };
+        assert_eq!(bits(TEST_RSA_2048_PUB_PEM), Some(2048));
+        assert_eq!(bits(TEST_RSA_3072_PUB_PEM), Some(3072));
+        assert_eq!(bits(TEST_RSA_4096_PUB_PEM), Some(4096));
+        assert_eq!(bits(TEST_RSA_4096_PUB_PKCS1_PEM), Some(4096));
+        let jwk_key = DecodingKey::from_jwk(&rsa_4096_jwk("k")).unwrap();
+        assert_eq!(super::rsa_modulus_bits(&jwk_key), Some(4096));
+        let hmac = DecodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap();
+        assert_eq!(super::rsa_modulus_bits(&hmac), None);
+    }
+
+    #[test]
+    fn unsigned_bit_len_ignores_leading_zeros() {
+        assert_eq!(super::unsigned_bit_len(&[]), None);
+        assert_eq!(super::unsigned_bit_len(&[0, 0]), None);
+        assert_eq!(super::unsigned_bit_len(&[1]), Some(1));
+        assert_eq!(super::unsigned_bit_len(&[0, 0x80, 0]), Some(16));
+        assert_eq!(super::unsigned_bit_len(&[0x01, 0xff]), Some(9));
+    }
+
+    #[test]
+    fn pkcs1_modulus_rejects_malformed_der() {
+        // SEQUENCE { INTEGER 0x05, INTEGER 0x03 }
+        let ok = [0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x03];
+        assert_eq!(super::pkcs1_modulus(&ok), Some(&[0x05][..]));
+        // Truncated, trailing data, wrong tags, missing exponent.
+        assert_eq!(super::pkcs1_modulus(&ok[..7]), None);
+        assert_eq!(super::pkcs1_modulus(&[&ok[..], &[0]].concat()), None);
+        assert_eq!(super::pkcs1_modulus(&[0x31, 0x03, 0x02, 0x01, 0x05]), None);
+        assert_eq!(super::pkcs1_modulus(&[0x30, 0x03, 0x02, 0x01, 0x05]), None);
+        // Oversized long-form length.
+        assert_eq!(super::pkcs1_modulus(&[0x30, 0x85, 1, 1, 1, 1, 1]), None);
     }
 
     /// Simple base64url encoding without padding (for constructing JWK OctetKey values).

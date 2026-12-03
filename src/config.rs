@@ -223,7 +223,7 @@ fn load_search_config() -> Result<SearchConfig> {
 
 fn load_static_auth(issuer: Option<&str>, audience: Option<&str>) -> Result<AuthConfig> {
     let algorithm =
-        parse_algorithm(&env::var("JWT_ALGORITHM").unwrap_or_else(|_| "HS256".to_owned()))?;
+        parse_algorithm(&env::var("JWT_ALGORITHM").unwrap_or_else(|_| "HS512".to_owned()))?;
     let validation = build_validation(algorithm, issuer, audience);
 
     match algorithm {
@@ -241,17 +241,15 @@ fn load_static_auth(issuer: Option<&str>, audience: Option<&str>) -> Result<Auth
                 validation: Arc::new(validation),
             }))
         }
-        Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
+        Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512 => {
             require_audience(audience, "an RSA public key")?;
             let pem = load_public_key_pem()?;
             Ok(AuthConfig::Static(StaticKeyConfig::from_rsa_pem(
-                &pem, validation,
-            )?))
-        }
-        Algorithm::ES256 | Algorithm::ES384 => {
-            require_audience(audience, "an EC public key")?;
-            let pem = load_public_key_pem()?;
-            Ok(AuthConfig::Static(StaticKeyConfig::from_ec_pem(
                 &pem, validation,
             )?))
         }
@@ -318,9 +316,17 @@ fn require_audience(audience: Option<&str>, key_source: &str) -> Result<()> {
     Ok(())
 }
 
+/// Minimum `JWT_SECRET` length, in bytes. 64 bytes is the HS512 block-size
+/// key length RFC 7518 requires for HS512, the default algorithm. The docs
+/// generate it with `openssl rand -hex 64` (128 characters, 512 random bits).
+const MIN_JWT_SECRET_BYTES: usize = 64;
+
 fn validate_hmac_secret(secret: &str) -> Result<()> {
-    if secret.len() < 32 {
-        bail!("JWT_SECRET must be at least 32 characters for HMAC JWT verification");
+    if secret.len() < MIN_JWT_SECRET_BYTES {
+        bail!(
+            "JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} characters for HMAC JWT \
+             verification; generate one with `openssl rand -hex 64`"
+        );
     }
     Ok(())
 }
@@ -385,8 +391,15 @@ fn parse_algorithm(value: &str) -> Result<Algorithm> {
         "RS256" => Ok(Algorithm::RS256),
         "RS384" => Ok(Algorithm::RS384),
         "RS512" => Ok(Algorithm::RS512),
-        "ES256" => Ok(Algorithm::ES256),
-        "ES384" => Ok(Algorithm::ES384),
+        "PS256" => Ok(Algorithm::PS256),
+        "PS384" => Ok(Algorithm::PS384),
+        "PS512" => Ok(Algorithm::PS512),
+        "ES256" | "ES384" | "ES512" | "EDDSA" => bail!(
+            "JWT_ALGORITHM '{value}' is no longer supported: elliptic-curve signatures are \
+             below the accepted strength; use HS512 or RSA (RS*/PS*) with a key of at least \
+             {} bits",
+            crate::auth::MIN_RSA_MODULUS_BITS
+        ),
         other => bail!("unsupported JWT_ALGORITHM '{other}'"),
     }
 }
@@ -520,8 +533,17 @@ mod tests {
         assert_eq!(parse_algorithm("RS256").unwrap(), Algorithm::RS256);
         assert_eq!(parse_algorithm("RS384").unwrap(), Algorithm::RS384);
         assert_eq!(parse_algorithm("RS512").unwrap(), Algorithm::RS512);
-        assert_eq!(parse_algorithm("ES256").unwrap(), Algorithm::ES256);
-        assert_eq!(parse_algorithm("ES384").unwrap(), Algorithm::ES384);
+        assert_eq!(parse_algorithm("PS256").unwrap(), Algorithm::PS256);
+        assert_eq!(parse_algorithm("PS384").unwrap(), Algorithm::PS384);
+        assert_eq!(parse_algorithm("PS512").unwrap(), Algorithm::PS512);
+    }
+
+    #[test]
+    fn parse_algorithm_rejects_elliptic_curves() {
+        for alg in ["ES256", "ES384", "ES512", "EdDSA"] {
+            let err = parse_algorithm(alg).unwrap_err();
+            assert!(err.to_string().contains("no longer supported"), "{alg}");
+        }
     }
 
     #[test]
@@ -542,13 +564,13 @@ mod tests {
 
     #[test]
     fn validate_hmac_secret_accepts_long() {
-        assert!(validate_hmac_secret("01234567890123456789012345678901").is_ok());
+        assert!(validate_hmac_secret(&"a".repeat(64)).is_ok());
     }
 
     #[test]
     fn validate_hmac_secret_rejects_short() {
-        let err = validate_hmac_secret("too-short").unwrap_err();
-        assert!(err.to_string().contains("at least 32 characters"));
+        let err = validate_hmac_secret(&"a".repeat(63)).unwrap_err();
+        assert!(err.to_string().contains("at least 64 characters"));
     }
 
     // -----------------------------------------------------------------------
@@ -744,7 +766,10 @@ mod tests {
                 ("DATABASE_URL", Some("postgres://localhost/test")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
             ],
             || {
                 let config = AppConfig::from_env().unwrap();
@@ -805,7 +830,10 @@ mod tests {
             &[
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a]very-long-secret-at-least-32-chars!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -851,7 +879,7 @@ mod tests {
             || {
                 let result = load_auth_config();
                 assert!(result.is_err());
-                assert!(result.unwrap_err().to_string().contains("at least 32"));
+                assert!(result.unwrap_err().to_string().contains("at least 64"));
             },
         );
     }
@@ -921,7 +949,7 @@ mod tests {
             ],
             vec![
                 ("JWT_MODE", Some("static")),
-                ("JWT_ALGORITHM", Some("ES256")),
+                ("JWT_ALGORITHM", Some("PS512")),
                 ("JWT_AUDIENCE", Some("")),
             ],
         ] {
@@ -938,7 +966,10 @@ mod tests {
             &[
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("0123456789abcdef0123456789abcdef")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_SECRET_FILE", None),
                 ("JWT_AUDIENCE", None),
             ],
@@ -1077,31 +1108,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn load_static_ec_missing_key() {
-        with_env_vars(
-            &[
-                ("JWT_AUDIENCE", Some("nissefhir")),
-                ("JWT_MODE", Some("static")),
-                ("JWT_ALGORITHM", Some("ES256")),
-                ("JWT_SECRET", None),
-                ("JWT_SECRET_FILE", None),
-                ("JWT_PUBLIC_KEY_PEM", None),
-                ("JWT_PUBLIC_KEY_PATH", None),
-            ],
-            || {
-                let result = load_auth_config();
-                assert!(result.is_err());
-                assert!(result.unwrap_err().to_string().contains("JWT public key"));
-            },
-        );
-    }
+    // A 2048-bit RSA public key: below the accepted minimum.
+    const TEST_RSA_2048_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u\n+qKhbwKfBstIs+bMY2Zkp18gnTxklLgs0gG+o0561MRpmHAXE5gTa5RiP3InC8gJ\ncLJPQGmNR/Vu36MThEoSjks2Lg2aaGr/sMbmGrUK5cYXWIFiAPxsWfRMUSN7YZFJ\nkdqPsm9Lo1E9jqnukEif+F61VBJ6mIUfpE6YiOvJim2rk+0M20IHXBQ/8v7U5I7r\nXIq6NKPHKxR3n9+niPKtkHQCb3TGpN/M5W7g7XyxAZ3RYMg+hWqcIGXflNiLt5Ei\nQwIDAQAB\n-----END PUBLIC KEY-----";
 
-    // The RSA public key PEM used for testing (2048-bit).
-    const TEST_RSA_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u\n+qKhbwKfBstIs+bMY2Zkp18gnTxklLgs0gG+o0561MRpmHAXE5gTa5RiP3InC8gJ\ncLJPQGmNR/Vu36MThEoSjks2Lg2aaGr/sMbmGrUK5cYXWIFiAPxsWfRMUSN7YZFJ\nkdqPsm9Lo1E9jqnukEif+F61VBJ6mIUfpE6YiOvJim2rk+0M20IHXBQ/8v7U5I7r\nXIq6NKPHKxR3n9+niPKtkHQCb3TGpN/M5W7g7XyxAZ3RYMg+hWqcIGXflNiLt5Ei\nQwIDAQAB\n-----END PUBLIC KEY-----";
-
-    // The EC public key PEM used for testing (P-256).
-    const TEST_EC_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoBGIlAqHWzG7aIgjDzY9a/dcCurC\np0+MjUBT8JKfj9aTLoYMYYS4YDYhzEGf4WC0w3xJP/M888igBJaOGtsk1g==\n-----END PUBLIC KEY-----";
+    const TEST_RSA_4096_PUB_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jwt/rsa-4096-public.pem"
+    ));
 
     #[test]
     fn load_static_rsa_with_pem() {
@@ -1111,7 +1124,7 @@ mod tests {
                 ("JWT_ALGORITHM", Some("RS256")),
                 ("JWT_SECRET", None),
                 ("JWT_SECRET_FILE", None),
-                ("JWT_PUBLIC_KEY_PEM", Some(TEST_RSA_PUB_PEM)),
+                ("JWT_PUBLIC_KEY_PEM", Some(TEST_RSA_4096_PUB_PEM)),
                 ("JWT_PUBLIC_KEY_PATH", None),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", Some("nissefhir")),
@@ -1124,21 +1137,48 @@ mod tests {
     }
 
     #[test]
-    fn load_static_ec_with_pem() {
+    fn load_static_rsa_rejects_keys_under_4096_bits() {
+        let rsa_3072 = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/jwt/rsa-3072-public.pem"
+        ));
+        for pem in [TEST_RSA_2048_PUB_PEM, rsa_3072] {
+            with_env_vars(
+                &[
+                    ("JWT_MODE", Some("static")),
+                    ("JWT_ALGORITHM", Some("RS256")),
+                    ("JWT_PUBLIC_KEY_PEM", Some(pem)),
+                    ("JWT_PUBLIC_KEY_PATH", None),
+                    ("JWT_ISSUER", None),
+                    ("JWT_AUDIENCE", Some("nissefhir")),
+                ],
+                || {
+                    let err = load_auth_config().expect_err("weak RSA key must be rejected");
+                    assert!(format!("{err:#}").contains("at least 4096 bits"), "{err:#}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn load_static_defaults_to_hs512() {
         with_env_vars(
             &[
                 ("JWT_MODE", Some("static")),
-                ("JWT_ALGORITHM", Some("ES256")),
-                ("JWT_SECRET", None),
+                ("JWT_ALGORITHM", None),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_SECRET_FILE", None),
-                ("JWT_PUBLIC_KEY_PEM", Some(TEST_EC_PUB_PEM)),
-                ("JWT_PUBLIC_KEY_PATH", None),
                 ("JWT_ISSUER", None),
-                ("JWT_AUDIENCE", Some("nissefhir")),
+                ("JWT_AUDIENCE", None),
             ],
             || {
-                let auth = load_auth_config().unwrap();
-                assert!(matches!(auth, AuthConfig::Static(_)));
+                let AuthConfig::Static(sc) = load_auth_config().unwrap() else {
+                    panic!("expected Static config");
+                };
+                assert_eq!(sc.validation.algorithms, vec![Algorithm::HS512]);
             },
         );
     }
@@ -1181,8 +1221,11 @@ mod tests {
     #[test]
     fn load_static_hmac_from_secret_file() {
         let tmp = "/tmp/__test_jwt_secret.txt";
-        std::fs::write(tmp, "a-very-long-secret-from-file-at-least-32-chars!!\n")
-            .expect("write tmp file");
+        std::fs::write(
+            tmp,
+            "a-very-long-secret-from-file-0123456789abcdef0123456789abcdef0123456789\n",
+        )
+        .expect("write tmp file");
         with_env_vars(
             &[
                 ("JWT_MODE", Some("static")),
@@ -1212,7 +1255,10 @@ mod tests {
                 ("DATABASE_URL_FILE", Some(tmp)),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_SECRET_FILE", None),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
@@ -1314,7 +1360,10 @@ mod tests {
                 ("SEARCH_MAX_COUNT", Some("60")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1348,7 +1397,10 @@ mod tests {
                 ("SEARCH_MAX_COUNT", Some("60")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1373,7 +1425,10 @@ mod tests {
                 ("DB_STATEMENT_TIMEOUT_MS", None),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1396,7 +1451,10 @@ mod tests {
                 ("SHUTDOWN_TIMEOUT_SECS", Some("0")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1421,7 +1479,10 @@ mod tests {
                 ("SHUTDOWN_TIMEOUT_SECS", None),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1442,7 +1503,10 @@ mod tests {
                 ("DB_STATEMENT_TIMEOUT_MS", Some("0")),
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", None),
                 ("JWT_AUDIENCE", None),
                 ("JWT_PUBLIC_KEY_PEM", None),
@@ -1568,7 +1632,10 @@ mod tests {
             &[
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_PUBLIC_KEY_PEM", None),
                 ("JWT_PUBLIC_KEY_PATH", None),
                 ("JWT_ISSUER", None),
@@ -1608,7 +1675,10 @@ mod tests {
             &[
                 ("JWT_MODE", Some("static")),
                 ("JWT_ALGORITHM", Some("HS256")),
-                ("JWT_SECRET", Some("a-very-long-secret-at-least-32-chars!!")),
+                (
+                    "JWT_SECRET",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
                 ("JWT_ISSUER", Some("https://issuer.example.com")),
                 ("JWT_AUDIENCE", Some("my-audience")),
                 ("JWT_PUBLIC_KEY_PEM", None),

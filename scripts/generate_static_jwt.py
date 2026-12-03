@@ -52,9 +52,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--algorithm",
-        default="HS256",
+        default="HS512",
         choices=["HS256", "HS384", "HS512"],
-        help="HMAC algorithm configured on the server",
+        help="HMAC algorithm configured on the server, defaults to HS512 "
+        "(the server default)",
     )
     parser.add_argument(
         "--sub",
@@ -100,9 +101,10 @@ def main() -> int:
         )
         return 2
 
-    if len(secret) < 32:
+    if len(secret.encode("utf-8")) < 64:
         print(
-            "error: JWT secret must be at least 32 characters",
+            "error: JWT secret must be at least 64 characters; "
+            "generate one with: openssl rand -hex 64",
             file=sys.stderr,
         )
         return 2

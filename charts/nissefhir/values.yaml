@@ -68,7 +68,8 @@ config:
   # FHIR base URL visible to clients (used for absolute references in bundles)
   # fhirBaseUrl: "https://fhir.example.com/fhir"
 
-  # JWT authentication mode: "static" (symmetric HS256) or "jwks" (RS256 via JWKS endpoint).
+  # JWT authentication mode: "static" (symmetric HS512, secret of at least 64
+  # characters) or "jwks" (RSA keys of at least 4096 bits from a JWKS endpoint).
   # The server does not implement a "none" mode; defaulting to it would prevent startup.
   jwtMode: "static"
   # JWT secret delivery for JWT_MODE=static.

@@ -35,7 +35,7 @@ The server supports both `JWT_SECRET` and `JWT_SECRET_FILE`. It also supports `D
 
 ```bash
 kubectl create secret generic my-release-jwt \
-  --from-literal=jwt-secret="$(openssl rand -hex 32)"
+  --from-literal=jwt-secret="$(openssl rand -hex 64)"
 
 helm install my-release ./charts/nissefhir \
   --set config.jwtMode=static \
@@ -62,7 +62,7 @@ Explicit secret value with `openssl`:
 helm install my-release ./charts/nissefhir \
   --set config.jwtMode=static \
   --set config.jwtSecret.create=true \
-  --set-string config.jwtSecret.value="$(openssl rand -hex 32)"
+  --set-string config.jwtSecret.value="$(openssl rand -hex 64)"
 ```
 
 ### File Delivery Mode

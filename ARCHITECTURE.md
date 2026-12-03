@@ -51,17 +51,22 @@ Verify tokens against a single static key — either HMAC or an asymmetric PEM.
 
 | Variable | Description |
 | --- | --- |
-| `JWT_ALGORITHM` | `HS256` (default), `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384` |
-| `JWT_SECRET` | Required for HMAC algorithms; minimum 32 chars |
-| `JWT_PUBLIC_KEY_PEM` or `JWT_PUBLIC_KEY_PATH` | Required for RSA/ECDSA algorithms |
+| `JWT_ALGORITHM` | `HS512` (default), `HS384`, `HS256`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512` |
+| `JWT_SECRET` | Required for HMAC algorithms; minimum 64 characters (`openssl rand -hex 64`) |
+| `JWT_PUBLIC_KEY_PEM` or `JWT_PUBLIC_KEY_PATH` | Required for RSA algorithms: an SPKI or PKCS#1 PEM public key of at least 4096 bits |
 | `JWT_ISSUER` | Optional — validate the `iss` claim |
-| `JWT_AUDIENCE` | Validate the `aud` claim. Optional for HMAC; required for RSA/ECDSA |
+| `JWT_AUDIENCE` | Validate the `aud` claim. Optional for HMAC; required for RSA |
 
-For production, prefer asymmetric verification (`RS256`/`ES256`) with a mounted public key.
+Key strength follows NSA advisory PP-26-4956 (December 2026), which treats RSA under 3072 bits and elliptic curves under P-384 as at risk, with a stricter floor:
+
+- RSA keys must be at least 4096 bits, in static and JWKS mode alike. Shorter keys are refused at startup (static) or ignored (JWKS).
+- Elliptic-curve and EdDSA signatures (`ES256`, `ES384`, `ES512`, `EdDSA`) are not supported. P-521 would qualify, but `jsonwebtoken` does not implement `ES512`.
+- HMAC is symmetric and unaffected; `HS512` is the default.
+- No post-quantum signature (ML-DSA, RFC 9964) is available in `jsonwebtoken` yet.
 
 #### `JWT_MODE=jwks`
 
-Fetch signing keys from an OpenID Connect / OAuth2 JWKS endpoint. Keys are loaded at startup (server fails fast if unreachable or if the set contains no usable key — fails closed) and refreshed in the background. A failed refresh or a set with no usable key (empty, malformed, or only unsupported algorithms) never replaces the current working set, so a transient bad response cannot wipe out verification keys.
+Fetch signing keys from an OpenID Connect / OAuth2 JWKS endpoint. Keys are loaded at startup (server fails fast if unreachable or if the set contains no usable key — fails closed) and refreshed in the background. Only RSA keys of at least 4096 bits (`RS*` or `PS*`; `RS256` when the key has no `alg`) are usable: elliptic-curve, EdDSA and symmetric (`oct`) keys, and shorter RSA keys, are ignored, and a token whose `kid` names one is rejected. With Keycloak, add an `rsa-generated` key provider with key size 4096 to the realm. A failed refresh or a set with no usable key (empty, malformed, or only unsupported or weak keys) never replaces the current working set, so a transient bad response cannot wipe out verification keys.
 
 | Variable | Description |
 | --- | --- |
@@ -76,9 +81,9 @@ The server decodes each token's `kid` header to find the matching key in the JWK
 
 ```bash
 
-export JWT_SECRET="$(openssl rand -hex 32)"
+export JWT_SECRET="$(openssl rand -hex 64)"
 JWT_MODE=static \
-JWT_ALGORITHM=HS256 \
+JWT_ALGORITHM=HS512 \
 SERVE_DOCS=true \
 DATABASE_URL=postgres://postgres:postgres@localhost/postgres \
 cargo run
