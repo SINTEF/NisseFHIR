@@ -1,5 +1,10 @@
 version: 2
 
+# Security updates only. `open-pull-requests-limit: 0` turns off routine
+# version-update PRs; Dependabot security updates (enabled in the repository
+# settings) still open PRs for dependencies with a known advisory. Routine
+# upgrades are done by hand in batches (`cargo outdated --root-deps-only`).
+#
 # The `references/fhir-reference-repository` and
 # `references/rusty-valkey-forward-auth` submodules are marked `update = none`
 # in .gitmodules: they are reading material only, and the pinned HL7 commit
@@ -11,21 +16,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      cargo-minor-and-patch:
-        update-types:
-          - minor
-          - patch
+    open-pull-requests-limit: 0
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
-    groups:
-      github-actions:
-        patterns:
-          - "*"
+    open-pull-requests-limit: 0
 
   # The Rust toolchain is pinned together in rust-toolchain.toml and the
   # Dockerfile, so only the runtime base image is left to Dependabot.
@@ -33,5 +30,6 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0
     ignore:
       - dependency-name: rust

@@ -1301,7 +1301,8 @@ mod tests {
 
         let app = build_router(AppState {
             store: PgStore::new(pool, GeoSearchMode::EarthDistance),
-            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET),
+            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET)
+                .unwrap(),
             fhir_base_url: "http://localhost:8080/fhir".to_owned(),
             search: SearchConfig {
                 default_count: 50,
@@ -1323,7 +1324,7 @@ mod tests {
                 resource_types: None,
                 exp: Some(4_102_444_800),
             },
-            &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .expect("token should encode");
 
@@ -1361,7 +1362,8 @@ mod tests {
 
         let app = build_router(AppState {
             store: PgStore::new(pool, GeoSearchMode::EarthDistance),
-            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET),
+            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET)
+                .unwrap(),
             fhir_base_url: "http://localhost:8080/fhir".to_owned(),
             search: SearchConfig {
                 default_count: 50,
@@ -1383,7 +1385,7 @@ mod tests {
                 resource_types: None,
                 exp: Some(4_102_444_800),
             },
-            &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         )
         .expect("token should encode");
 
@@ -1424,7 +1426,8 @@ mod tests {
             .expect("lazy pool should build");
         AppState {
             store: PgStore::new(pool, GeoSearchMode::EarthDistance),
-            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET),
+            auth: AuthConfig::from_hmac_secret(jsonwebtoken::Algorithm::HS256, TEST_SECRET)
+                .unwrap(),
             fhir_base_url: "http://localhost:8080/fhir".to_owned(),
             search: SearchConfig {
                 default_count: 50,
